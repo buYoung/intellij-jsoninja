@@ -36,10 +36,10 @@ jobs:
           persist-credentials: false
 
       - name: Gradle Wrapper Validation
-        uses: gradle/actions/wrapper-validation@v6.3.0
+        uses: gradle/actions/wrapper-validation@v6.5.0
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: zulu
           java-version: 21
@@ -49,7 +49,7 @@ jobs:
         run: bash .github/scripts/setup-wasi.sh
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6.3.0
+        uses: gradle/actions/setup-gradle@v6.5.0
         with:
           cache-read-only: ${{ github.ref_type == 'tag' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
 
@@ -72,6 +72,7 @@ jobs:
       - name: Compile, test, check, and package
         shell: bash
         run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           CACHE_OPTION=--build-cache
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             CACHE_OPTION=--no-build-cache
@@ -80,7 +81,7 @@ jobs:
 
       - name: Rust Tests
         working-directory: tree-sitter-wasm
-        run: cargo test
+        run: cargo test --locked
 
       - name: Select all recommended verification IDEs
         if: github.ref != 'refs/heads/main'
@@ -120,6 +121,15 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      - name: Collect the plugin used by the test sandbox
+        if: github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          TESTED_PLUGIN_DIRS=(.intellijPlatform/sandbox/*/*/plugins-test)
+          test "${#TESTED_PLUGIN_DIRS[@]}" -eq 1
+          cp -R "${TESTED_PLUGIN_DIRS[0]}" build/tested-plugin
+
       - name: Upload test evidence
         if: github.ref != 'refs/heads/main'
         uses: actions/upload-artifact@v7
@@ -128,7 +138,7 @@ jobs:
           path: |
             build/toolchains.txt
             build/verifier-ides.txt
-            build/idea-sandbox/*/plugins-test
+            build/tested-plugin
             src/main/resources/wasm/tree-sitter/tree-sitter.wasm
           if-no-files-found: error
 
@@ -169,13 +179,13 @@ jobs:
           path: build/distributions
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: zulu
           java-version: 21
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6.3.0
+        uses: gradle/actions/setup-gradle@v6.5.0
         with:
           # Reuse build dependencies without filling the shared cache with seven IDE distributions.
           cache-read-only: true
@@ -185,17 +195,26 @@ jobs:
         env:
           PLUGIN_VERIFICATION_IDE: ${{ matrix.ide }}
         run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mapfile -t ARCHIVES < <(find build/distributions -maxdepth 1 -name '*.zip')
           test "${#ARCHIVES[@]}" -eq 1
           ./gradlew verifyPlugin "-PverifiedPluginArchive=${ARCHIVES[0]}" \
             "-PpluginVerificationIde=$PLUGIN_VERIFICATION_IDE" --no-configuration-cache
+
+      - name: Keep reports grouped by requested IDE
+        if: always()
+        env:
+          PLUGIN_VERIFICATION_IDE: ${{ matrix.ide }}
+        run: |
+          mkdir -p build/verifier-results
+          mv build/reports/pluginVerifier "build/verifier-results/$PLUGIN_VERIFICATION_IDE"
 
       - name: Collect verifier results
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: plugin-verifier-${{ matrix.ide }}-${{ github.sha }}
-          path: build/reports/pluginVerifier
+          path: build/verifier-results
           if-no-files-found: error
 
   verified:
@@ -230,35 +249,24 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           pattern: plugin-verifier-*-${{ github.sha }}
-          path: build/reports/pluginVerifier
+          path: build/verifier-results
           merge-multiple: true
-
-      - name: Require a verdict for every recommended IDE
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          expected = Path('build/verifier-ides.txt').read_text().splitlines()
-          verdicts = list(Path('build/reports/pluginVerifier').glob('*/plugins/com.livteam.jsoninja/*/verification-verdict.txt'))
-          if not expected or len(verdicts) != len(expected):
-              raise ValueError(f'Expected {len(expected)} IDE verdicts, found {len(verdicts)}')
-          PY
 
       - name: Record verified artifact
         shell: bash
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mapfile -t ARCHIVES < <(find build/distributions -maxdepth 1 -name '*.zip')
           test "${#ARCHIVES[@]}" -eq 1
-          mapfile -t TESTED_PLUGIN_DIRS < <(find build/idea-sandbox -maxdepth 2 -type d -name plugins-test)
-          test "${#TESTED_PLUGIN_DIRS[@]}" -eq 1
           python3 .github/scripts/plugin_artifact.py create \
             --archive "${ARCHIVES[0]}" --output build/verified \
             --commit "$(git rev-parse HEAD)" --tag "$RELEASE_TAG" \
-            --tested-plugin-dir "${TESTED_PLUGIN_DIRS[0]}" \
+            --tested-plugin-dir build/tested-plugin \
             --wasm src/main/resources/wasm/tree-sitter/tree-sitter.wasm \
-            --toolchains build/toolchains.txt --verifier-reports build/reports/pluginVerifier
+            --toolchains build/toolchains.txt --verifier-reports build/verifier-results \
+            --verifier-ides build/verifier-ides.txt
 
       - name: Upload verified artifact
         uses: actions/upload-artifact@v7
@@ -294,14 +302,14 @@ jobs:
 
       # Set up Java environment for the next steps
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: zulu
           java-version: 21
 
       # Run Qodana inspections
       - name: Qodana - Code Inspection
-        uses: JetBrains/qodana-action@v2026.2.1
+        uses: JetBrains/qodana-action@v2026.3.4
         with:
           cache-default-branch-only: true
 
@@ -328,58 +336,104 @@ jobs:
           path: verified
 
       - name: Check artifact identity
-        run: python3 .github/scripts/plugin_artifact.py check --bundle verified --commit "$(git rev-parse HEAD)" --tag "$RELEASE_TAG"
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 .github/scripts/plugin_artifact.py check --bundle verified --commit "$GITHUB_SHA" --tag "$RELEASE_TAG"
 
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: zulu
           java-version: 21
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6.3.0
+        uses: gradle/actions/setup-gradle@v6.5.0
 
       - name: Sign verified plugin when configured
+        id: signing
+        shell: bash
         env:
           CERTIFICATE_CHAIN: ${{ secrets.CERTIFICATE_CHAIN }}
           PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
           PRIVATE_KEY_PASSWORD: ${{ secrets.PRIVATE_KEY_PASSWORD }}
-        run: ./gradlew signPlugin -PverifiedPluginArchive=verified/verified-plugin.zip --no-configuration-cache
+        run: |
+          if [[ -n "$CERTIFICATE_CHAIN$PRIVATE_KEY$PRIVATE_KEY_PASSWORD" ]]; then
+            : "${CERTIFICATE_CHAIN:?Missing signing certificate}" "${PRIVATE_KEY:?Missing signing key}"
+            ./gradlew signPlugin -PverifiedPluginArchive=verified/verified-plugin.zip --no-configuration-cache
+            test -s verified/verified-plugin-signed.zip
+            ./gradlew verifyPluginSignature -PverifiedPluginArchive=verified/verified-plugin-signed.zip --no-configuration-cache
+            echo 'signed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'signed=false' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Verify final release bytes
         shell: bash
+        env:
+          VERIFIER_IDES: ${{ needs.build.outputs.verifier-ides }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
           ARCHIVE=verified/verified-plugin.zip
-          if [[ -f verified/verified-plugin-signed.zip ]]; then
+          OPTIONS=()
+          if [[ "$SIGNED" == true ]]; then
             ARCHIVE=verified/verified-plugin-signed.zip
+            OPTIONS+=(--signed)
+          else
+            test "$SIGNED" = false
           fi
-          ./gradlew verifyPlugin -PverifiedPluginArchive="$ARCHIVE" --no-configuration-cache
+          mkdir -p build/verifier-results
+          jq -r '.[]' <<< "$VERIFIER_IDES" > build/verifier-ides.txt
+          while IFS= read -r ide; do
+            ./gradlew verifyPlugin -PverifiedPluginArchive="$ARCHIVE" "-PpluginVerificationIde=$ide" --no-configuration-cache </dev/null
+            mv build/reports/pluginVerifier "build/verifier-results/$ide"
+          done < build/verifier-ides.txt
           {
             java -version
             ./gradlew --version
             cat gradle/libs.versions.toml
           } > build/release-toolchains.txt 2>&1
-          python3 .github/scripts/plugin_artifact.py create \
+          python3 .github/scripts/plugin_artifact.py create "${OPTIONS[@]}" \
             --archive "$ARCHIVE" --prior-bundle verified --output release-bundle \
-            --commit "$(git rev-parse HEAD)" --tag "$RELEASE_TAG" \
+            --commit "$GITHUB_SHA" --tag "$RELEASE_TAG" \
             --toolchains build/release-toolchains.txt \
-            --verifier-reports build/reports/pluginVerifier
+            --verifier-ides build/verifier-ides.txt --verifier-reports build/verifier-results
           cd release-bundle
           zip -qr ../verified-plugin-bundle.zip .
 
-      - name: Remove Old Release Drafts
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api repos/{owner}/{repo}/releases \
-            --jq '.[] | select(.draft == true) | .id' \
-            | xargs -I '{}' gh api -X DELETE repos/{owner}/{repo}/releases/{}
-
-      - name: Create Release Draft
+      - name: Create or complete this tag's automated draft
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_NOTES: ${{ needs.build.outputs.changelog }}
         run: |
-          printf '%s\n' "$RELEASE_NOTES" > "$RUNNER_TEMP/release-notes.md"
-          gh release create "$RELEASE_TAG" release-bundle/verified-plugin.zip verified-plugin-bundle.zip \
-            --draft --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+          existing=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' |
+            jq -sc --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)] |
+              if length > 1 then error("Ambiguous release tag") else .[0] end')
+          if [[ "$existing" == null ]]; then
+            printf '%s\n' "$RELEASE_NOTES" > "$RUNNER_TEMP/release-notes.md"
+            OPTIONS=()
+            if [[ "$RELEASE_TAG" == *-* ]]; then OPTIONS+=(--prerelease); fi
+            gh release create "$RELEASE_TAG" release-bundle/verified-plugin.zip verified-plugin-bundle.zip \
+              --verify-tag --draft "${OPTIONS[@]}" --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+            exit 0
+          fi
+          jq -e '.draft and .author.login == "github-actions[bot]"' <<< "$existing" >/dev/null
+          # Never overwrite an asset. A retry can finish an interrupted upload only for the same bytes.
+          missing=()
+          for asset in release-bundle/verified-plugin.zip verified-plugin-bundle.zip; do
+            name=${asset##*/}
+            if jq -e --arg name "$name" '.assets | any(.name == $name)' <<< "$existing" >/dev/null; then
+              gh release download "$RELEASE_TAG" --pattern "$name" --dir existing
+            else
+              missing+=("$asset")
+            fi
+          done
+          if [[ -f existing/verified-plugin.zip ]]; then
+            cmp existing/verified-plugin.zip release-bundle/verified-plugin.zip
+          fi
+          if [[ -f existing/verified-plugin-bundle.zip ]]; then
+            unzip -q existing/verified-plugin-bundle.zip -d previous
+            python3 .github/scripts/plugin_artifact.py check --bundle previous --commit "$GITHUB_SHA" --tag "$RELEASE_TAG"
+            cmp previous/verified-plugin.zip release-bundle/verified-plugin.zip
+          fi
+          if (( ${#missing[@]} )); then gh release upload "$RELEASE_TAG" "${missing[@]}"; fi

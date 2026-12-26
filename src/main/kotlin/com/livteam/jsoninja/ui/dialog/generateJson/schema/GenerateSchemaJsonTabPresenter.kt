@@ -14,7 +14,9 @@ import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.ui.ValidationInfo
+import com.intellij.openapi.util.text.StringUtil
 import com.livteam.jsoninja.LocalizationBundle
+import com.livteam.jsoninja.services.JsonHttpConnection
 import com.livteam.jsoninja.services.JsonObjectMapperService
 import com.livteam.jsoninja.services.JsoninjaCoroutineScopeService
 import com.livteam.jsoninja.services.schema.JsonSchemaDataGenerationService
@@ -25,8 +27,6 @@ import com.livteam.jsoninja.ui.dialog.generateJson.model.JsonGenerationMode
 import com.livteam.jsoninja.ui.dialog.generateJson.model.SchemaPropertyGenerationMode
 import com.livteam.jsoninja.utils.JsonHelperUtils
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URI
 import javax.swing.JComponent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -34,16 +34,20 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class GenerateSchemaJsonTabPresenter(
     private val project: Project,
-    private val initialConfig: JsonGenerationConfig = JsonGenerationConfig(generationMode = JsonGenerationMode.SCHEMA),
-    initialSchemaUrlText: String = "",
+    initialDraft: SchemaDraft? = null,
 ) {
     private val LOG = logger<GenerateSchemaJsonTabPresenter>()
-    private val view = GenerateSchemaJsonTabView(project, initialConfig, initialSchemaUrlText)
+    private val initialConfig = initialDraft?.config ?: JsonGenerationConfig(
+        generationMode = JsonGenerationMode.SCHEMA,
+        schemaText = LocalizationBundle.message("dialog.generate.json.schema.placeholder"),
+    )
+    private val view = GenerateSchemaJsonTabView(project, initialConfig, initialDraft?.urlInput ?: SchemaUrlInput())
     private val schemaStoreCatalogService = service<SchemaStoreCatalogService>()
     private val schemaDataGenerationService = project.getService(JsonSchemaDataGenerationService::class.java)
     private val coroutineScope = project.service<JsoninjaCoroutineScopeService>().createChildScope()
@@ -55,12 +59,14 @@ class GenerateSchemaJsonTabPresenter(
     private var schemaStoreCatalogState = SchemaStoreCatalogState.LOADING
     private var hasStartedCatalogLoad = false
     private var schemaStoreFilterJob: Job? = null
-    private var schemaUrlLoadJob: Job? = null
-    private var schemaUrlLoadSequence = 0L
+    private var schemaLoadJob: Job? = null
+    private var schemaLoadSequence = 0L
+    private var isLoadingFromUrl = false
     private var schemaRetrievalUri: String? = initialConfig.schemaRetrievalUri
 
     init {
         view.setOnSchemaUrlInputChanged {
+            cancelSchemaLoad()
             view.clearUrlError()
             if (!hasStartedCatalogLoad || schemaStoreCatalogState == SchemaStoreCatalogState.FAILED) {
                 ensureSchemaStoreCatalogLoaded()
@@ -69,8 +75,15 @@ class GenerateSchemaJsonTabPresenter(
         }
         view.setOnLoadSchemaFromUrlRequested { handleLoadOrCancelSchemaFromUrl() }
         view.setOnLoadSchemaFromFileRequested { loadSchemaFromFile() }
-        view.setOnLoadSchemaFromTabRequested { loadSchemaFromCurrentTab() }
-        view.setOnSchemaSourceReplaced { schemaRetrievalUri = null }
+        view.setOnLoadSchemaFromTabRequested {
+            loadSchemaFromCurrentTab(JsonHelperUtils.getCurrentJsonFromToolWindow(project))
+        }
+        view.setOnSchemaEdited { isReplacement ->
+            cancelSchemaLoad()
+            view.clearUrlError()
+            if (isReplacement) schemaRetrievalUri = null
+            if (isReplacement || view.schemaUrlInput.isSelectionPending) clearSchemaUrlInput()
+        }
     }
 
     fun getComponent(): JComponent {
@@ -112,13 +125,15 @@ class GenerateSchemaJsonTabPresenter(
             )
         }
 
-        if (view.hasPendingSchemaStoreSelectionLoad()) {
+        if (schemaLoadJob?.isActive == true) {
+            return ValidationInfo(LocalizationBundle.message("dialog.generate.json.schema.url.loading"), view.getSchemaInputComponent())
+        }
+        if (view.schemaUrlInput.isSelectionPending) {
             val warningMessage = LocalizationBundle.message("validation.error.schema.store.load.required")
             return ValidationInfo(warningMessage, view.getSchemaUrlInputComponent())
         }
 
-        val rawSchemaText = view.getSchemaText()
-        val schemaText = rawSchemaText.trim()
+        val schemaText = view.getSchemaText()
         if (schemaText.isBlank()) {
             return ValidationInfo(
                 LocalizationBundle.message("validation.error.schema.required"),
@@ -136,8 +151,12 @@ class GenerateSchemaJsonTabPresenter(
         return try {
             schemaDataGenerationService.validateSchemaText(schemaText)
             null
+        } catch (cancellationException: CancellationException) {
+            throw cancellationException
+        } catch (cancellationException: ProcessCanceledException) {
+            throw cancellationException
         } catch (generationException: JsonSchemaGenerationException) {
-            resolveErrorOffset(rawSchemaText, generationException.jsonPointer, generationException.cause)
+            resolveErrorOffset(schemaText, generationException.jsonPointer, generationException.cause)
                 ?.let(view::navigateToOffset)
             val pointerSuffix = generationException.jsonPointer
                 ?.takeIf { it.isNotBlank() && it != "#" }
@@ -155,7 +174,9 @@ class GenerateSchemaJsonTabPresenter(
         }
     }
 
-    fun getCurrentSessionConfig(): JsonGenerationConfig {
+    fun getDraft(): SchemaDraft = SchemaDraft(getConfig(), view.schemaUrlInput)
+
+    fun getConfig(): JsonGenerationConfig {
         val schemaPropertyGenerationMode = view.getSchemaPropertyGenerationMode()
         val isCommentedMode = schemaPropertyGenerationMode == SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL_COMMENTED
         return JsonGenerationConfig(
@@ -169,25 +190,10 @@ class GenerateSchemaJsonTabPresenter(
         )
     }
 
-    fun getCurrentSchemaUrlText(): String = view.getSchemaUrlEditorText()
-
-    fun getConfig(): JsonGenerationConfig {
-        val schemaPropertyGenerationMode = view.getSchemaPropertyGenerationMode()
-        val isCommentedMode = schemaPropertyGenerationMode == SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL_COMMENTED
-        return JsonGenerationConfig(
-            generationMode = JsonGenerationMode.SCHEMA,
-            isJson5 = view.isJson5Selected() || isCommentedMode,
-            schemaText = view.getSchemaText(),
-            schemaOutputCount = view.getSchemaOutputCountText().toInt(),
-            schemaPropertyGenerationMode = schemaPropertyGenerationMode,
-            schemaRetrievalUri = schemaRetrievalUri
-        )
-    }
-
     fun dispose() {
         isDisposed = true
         schemaStoreFilterJob?.cancel()
-        schemaUrlLoadJob?.cancel()
+        cancelSchemaLoad()
         coroutineScope.cancel()
         view.dispose()
     }
@@ -229,7 +235,7 @@ class GenerateSchemaJsonTabPresenter(
                 val parsedSchemaStoreCatalogItems = schemaStoreCatalogService.getCatalog()
 
                 withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {
-                    if (isDisposed) return@withContext
+                    if (isDisposed || project.isDisposed) return@withContext
                     schemaStoreCatalogItems = parsedSchemaStoreCatalogItems
                     schemaStoreCatalogState = SchemaStoreCatalogState.READY
                     filterSchemaStoreCatalogItemsByInput()
@@ -241,7 +247,7 @@ class GenerateSchemaJsonTabPresenter(
             } catch (exception: Exception) {
                 LOG.warn("Failed to load SchemaStore catalog.", exception)
                 withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {
-                    if (isDisposed) return@withContext
+                    if (isDisposed || project.isDisposed) return@withContext
                     schemaStoreCatalogItems = emptyList()
                     schemaStoreCatalogState = SchemaStoreCatalogState.FAILED
                     view.updateSchemaUrlSuggestions(
@@ -275,7 +281,7 @@ class GenerateSchemaJsonTabPresenter(
             }
 
             withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {
-                if (isDisposed) return@withContext
+                if (isDisposed || project.isDisposed) return@withContext
                 if (schemaStoreCatalogState != SchemaStoreCatalogState.READY) return@withContext
                 if (view.getSchemaUrlEditorText() != editorText) return@withContext
 
@@ -303,7 +309,7 @@ class GenerateSchemaJsonTabPresenter(
         }
     }
 
-    private fun filterSchemaStoreCatalogItems(
+    private suspend fun filterSchemaStoreCatalogItems(
         catalogItems: List<SchemaStoreCatalogItem>,
         editorText: String
     ): List<SchemaStoreCatalogItem> {
@@ -313,6 +319,7 @@ class GenerateSchemaJsonTabPresenter(
         } else {
             catalogItems
                 .mapNotNull { schemaStoreCatalogItem ->
+                    currentCoroutineContext().ensureActive()
                     calculateSearchScore(schemaStoreCatalogItem, normalizedFilterKeyword)?.let { searchScore ->
                         schemaStoreCatalogItem to searchScore
                     }
@@ -399,7 +406,7 @@ class GenerateSchemaJsonTabPresenter(
         var bestSimilaritySearchScore = 0
         searchTokens.forEach { searchToken ->
             val maximumLength = maxOf(searchToken.length, searchKeyword.length)
-            if (maximumLength == 0) {
+            if (minOf(searchToken.length, searchKeyword.length) < maximumLength * MINIMUM_TOKEN_SIMILARITY) {
                 return@forEach
             }
 
@@ -453,156 +460,122 @@ class GenerateSchemaJsonTabPresenter(
         return previousDistanceRow[secondText.length]
     }
 
-    private fun handleLoadOrCancelSchemaFromUrl() {
-        val activeJob = schemaUrlLoadJob
-        if (activeJob != null && activeJob.isActive) {
-            schemaUrlLoadSequence++
-            activeJob.cancel()
-            schemaUrlLoadJob = null
-            view.setUrlLoading(false)
-            return
-        }
-        loadSchemaFromUrl()
+    private fun clearSchemaUrlInput() {
+        if (view.schemaUrlInput.text.isEmpty()) return
+        view.clearSchemaUrlInput()
+        filterSchemaStoreCatalogItemsByInput()
     }
 
-    private fun loadSchemaFromUrl() {
+    private fun cancelSchemaLoad() {
+        schemaLoadSequence++
+        schemaLoadJob?.cancel()
+        schemaLoadJob = null
+        if (isLoadingFromUrl && !isDisposed) view.setUrlLoading(false)
+        isLoadingFromUrl = false
+    }
+
+    private fun handleLoadOrCancelSchemaFromUrl() {
+        if (isLoadingFromUrl) {
+            cancelSchemaLoad()
+            return
+        }
         view.clearUrlError()
-        val schemaUrl = view.getSchemaUrlInputText()
+        val schemaUrl = view.schemaUrlInput.url
         if (schemaUrl.isBlank()) {
             showSchemaUrlError(LocalizationBundle.message("dialog.generate.json.schema.url.empty"))
             return
         }
-
-        if (!schemaUrl.startsWith("http://") && !schemaUrl.startsWith("https://")) {
+        if (!schemaUrl.startsWith("http://", true) && !schemaUrl.startsWith("https://", true)) {
             showSchemaUrlError(LocalizationBundle.message("dialog.generate.json.schema.url.invalid"))
             return
         }
 
-        val loadSequence = ++schemaUrlLoadSequence
-        schemaUrlLoadJob?.cancel()
-        view.setUrlLoading(true)
+        loadSchemaSource(fromUrl = true) {
+            val context = currentCoroutineContext()
+            val response = JsonHttpConnection.fetchSchema(schemaUrl) { context.ensureActive() }
+            if (response.text.isBlank()) {
+                throw IOException(LocalizationBundle.message("dialog.generate.json.schema.url.fetch.empty"))
+            }
+            SchemaSource(response.text, response.finalUrl)
+        }
+    }
 
-        schemaUrlLoadJob = coroutineScope.launch {
-            if (isDisposed) return@launch
+    private fun loadSchemaFromFile() {
+        cancelSchemaLoad()
+        view.clearUrlError()
+        val chooserSequence = schemaLoadSequence
+        val descriptor = FileChooserDescriptor(true, false, false, false, false, false)
+            .withFileFilter { file -> file.extension.equals("json", ignoreCase = true) }
+
+        FileChooser.chooseFile(descriptor, project, null) { virtualFile ->
+            if (!isCurrentLoad(chooserSequence)) return@chooseFile
+            loadSchemaSource(fromUrl = false) {
+                val fileUri = try {
+                    virtualFile.toNioPath().toUri().toString()
+                } catch (_: UnsupportedOperationException) {
+                    virtualFile.url
+                }
+                val bytes = virtualFile.contentsToByteArray()
+                currentCoroutineContext().ensureActive()
+                SchemaSource(String(bytes, virtualFile.charset), fileUri)
+            }
+        }
+    }
+
+    internal fun loadSchemaFromCurrentTab(currentJson: String?) {
+        cancelSchemaLoad()
+        view.clearUrlError()
+        if (currentJson.isNullOrBlank()) {
+            showSchemaUrlError(LocalizationBundle.message("dialog.generate.json.schema.load.tab.empty"))
+            return
+        }
+        applySchemaSource(SchemaSource(currentJson, null), fromUrl = false)
+    }
+
+    internal data class SchemaSource(val text: String, val retrievalUri: String?)
+
+    internal fun loadSchemaSource(fromUrl: Boolean, readSource: suspend () -> SchemaSource) {
+        cancelSchemaLoad()
+        val sequence = schemaLoadSequence
+        isLoadingFromUrl = fromUrl
+        if (fromUrl) view.setUrlLoading(true)
+        val modality = ModalityState.stateForComponent(view.component)
+        schemaLoadJob = coroutineScope.launch(Dispatchers.EDT + modality.asContextElement()) {
             try {
-                val fetchedSchemaText = withContext(Dispatchers.IO) {
-                    fetchSchemaText(schemaUrl)
+                val source = withContext(Dispatchers.IO) {
+                    val loaded = readSource()
+                    currentCoroutineContext().ensureActive()
+                    loaded.copy(text = StringUtil.convertLineSeparators(loaded.text))
                 }
-                if (fetchedSchemaText.trim().isEmpty()) {
-                    throw IOException(LocalizationBundle.message("dialog.generate.json.schema.url.fetch.empty"))
-                }
-
-                withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {
-                    if (isDisposed || loadSequence != schemaUrlLoadSequence) return@withContext
-                    setSchemaEditorText(fetchedSchemaText)
-                    schemaRetrievalUri = schemaUrl
-                    view.markSchemaStoreSelectionLoaded()
-                    view.clearUrlError()
-                }
+                if (isCurrentLoad(sequence)) applySchemaSource(source, fromUrl)
             } catch (cancellationException: CancellationException) {
                 throw cancellationException
             } catch (cancellationException: ProcessCanceledException) {
                 throw cancellationException
             } catch (exception: Exception) {
-                val message = exception.message
-                    ?: LocalizationBundle.message("dialog.generate.json.schema.url.fetch.failed")
-                withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {
-                    if (isDisposed || loadSequence != schemaUrlLoadSequence) return@withContext
-                    showSchemaUrlError(message)
+                if (isCurrentLoad(sequence)) {
+                    showSchemaUrlError(exception.message ?: LocalizationBundle.message("dialog.generate.json.schema.url.fetch.failed"))
                 }
             } finally {
-                withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {
-                    if (isDisposed || loadSequence != schemaUrlLoadSequence) return@withContext
-                    view.setUrlLoading(false)
+                if (isCurrentLoad(sequence)) {
+                    schemaLoadJob = null
+                    isLoadingFromUrl = false
+                    if (fromUrl) view.setUrlLoading(false)
                 }
             }
         }
     }
 
-    private fun loadSchemaFromFile() {
+    private fun isCurrentLoad(sequence: Long): Boolean =
+        !isDisposed && !project.isDisposed && sequence == schemaLoadSequence
+
+    private fun applySchemaSource(source: SchemaSource, fromUrl: Boolean) {
+        WriteCommandAction.runWriteCommandAction(project) {
+            view.setSchemaEditorText(source.text, fromUrl)
+            schemaRetrievalUri = source.retrievalUri
+        }
+        if (!fromUrl) clearSchemaUrlInput()
         view.clearUrlError()
-        val descriptor = FileChooserDescriptor(
-            true,
-            false,
-            false,
-            false,
-            false,
-            false,
-        ).withFileFilter { file ->
-            val lower = file.name.lowercase()
-            lower.endsWith(".json") || lower.endsWith(".json5")
-        }
-
-        FileChooser.chooseFile(descriptor, project, null) { virtualFile ->
-            if (isDisposed || project.isDisposed) return@chooseFile
-            coroutineScope.launch {
-                try {
-                    val content = withContext(Dispatchers.IO) {
-                        String(virtualFile.contentsToByteArray(), virtualFile.charset)
-                    }
-                    val fileUri = runCatching { virtualFile.toNioPath().toUri().toString() }
-                        .getOrElse { virtualFile.url }
-                    withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {
-                        if (isDisposed || project.isDisposed) return@withContext
-                        setSchemaEditorText(content)
-                        schemaRetrievalUri = fileUri
-                        view.clearUrlError()
-                    }
-                } catch (cancellationException: CancellationException) {
-                    throw cancellationException
-                } catch (cancellationException: ProcessCanceledException) {
-                    throw cancellationException
-                } catch (exception: Exception) {
-                    withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {
-                        if (isDisposed || project.isDisposed) return@withContext
-                        showSchemaUrlError(
-                            exception.message ?: LocalizationBundle.message("dialog.generate.json.schema.url.fetch.failed")
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    private fun loadSchemaFromCurrentTab() {
-        view.clearUrlError()
-        val currentJson = JsonHelperUtils.getCurrentJsonFromToolWindow(project)?.trim()
-        if (currentJson.isNullOrBlank()) {
-            showSchemaUrlError(LocalizationBundle.message("dialog.generate.json.schema.load.tab.empty"))
-            return
-        }
-        setSchemaEditorText(currentJson)
-        schemaRetrievalUri = null
-    }
-
-    private suspend fun fetchSchemaText(schemaUrl: String): String {
-        val connection = URI(schemaUrl).toURL().openConnection() as HttpURLConnection
-        val cancellationHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                runCatching { connection.disconnect() }
-            }
-        }
-        return try {
-            connection.requestMethod = "GET"
-            connection.connectTimeout = 10_000
-            connection.readTimeout = 15_000
-            connection.instanceFollowRedirects = true
-            connection.setRequestProperty("Accept", "application/schema+json, application/json;q=0.9, */*;q=0.8")
-
-            val responseCode = connection.responseCode
-            if (responseCode !in 200..299) {
-                connection.errorStream?.use {
-                    throw IOException(LocalizationBundle.message("dialog.generate.json.schema.url.http.status", responseCode))
-                }
-                throw IOException(LocalizationBundle.message("dialog.generate.json.schema.url.http.status", responseCode))
-            }
-            connection.inputStream.bufferedReader().use { reader ->
-                reader.readText()
-            }
-        } finally {
-            cancellationHandle?.dispose()
-            connection.disconnect()
-        }
     }
 
     private fun resolveErrorOffset(schemaText: String, jsonPointer: String?, cause: Throwable?): Int? {
@@ -628,7 +601,7 @@ class GenerateSchemaJsonTabPresenter(
             segment.replace("~1", "/").replace("~0", "~")
         }
         val mapper = service<JsonObjectMapperService>().standardObjectMapper
-        return runCatching {
+        return try {
             mapper.factory.createParser(schemaText).use { parser ->
                 val containerTypes = ArrayDeque<Boolean>() // true = object, false = array
                 val pathSegments = ArrayDeque<String>()
@@ -688,7 +661,9 @@ class GenerateSchemaJsonTabPresenter(
                 }
                 null
             }
-        }.getOrNull()
+        } catch (_: IOException) {
+            null
+        }
     }
 
     private fun enterValue(
@@ -721,12 +696,6 @@ class GenerateSchemaJsonTabPresenter(
             index++
         }
         return (index + (columnNumber - 1)).coerceIn(0, text.length)
-    }
-
-    private fun setSchemaEditorText(schemaText: String) {
-        WriteCommandAction.runWriteCommandAction(project) {
-            view.setSchemaEditorText(schemaText)
-        }
     }
 
     private fun showSchemaUrlError(errorMessage: String) {

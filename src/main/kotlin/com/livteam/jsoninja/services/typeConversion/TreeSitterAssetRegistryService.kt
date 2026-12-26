@@ -6,13 +6,14 @@ import com.livteam.jsoninja.model.SupportedLanguage
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 
+/** SCM resources are for explicit query execution, not the WASM analyze_source entry point. */
 @Service(Service.Level.APP)
 class TreeSitterAssetRegistryService : Disposable {
     private val queryTextCache = ConcurrentHashMap<SupportedLanguage, String>()
     private val queryUtf8BytesCache = ConcurrentHashMap<SupportedLanguage, ByteArray>()
 
     fun getQueryResourcePath(language: SupportedLanguage): String {
-        return "tree-sitter/queries/${language.name.lowercase()}/type-declarations.scm"
+        return "tree-sitter/queries/${language.resourceKey}/type-declarations.scm"
     }
 
     fun loadQuery(language: SupportedLanguage): String {

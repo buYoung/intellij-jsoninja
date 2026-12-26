@@ -28,18 +28,22 @@ class JsonToTypeDialogSettingsAdapter(
         currentConfig: JsonToTypeDialogConfig,
         language: SupportedLanguage,
     ): JsonToTypeDialogConfig {
+        if (currentConfig.language == language) return currentConfig
+        val saved = load().takeIf { it.language == language }
         return currentConfig.copy(
             language = language,
-            namingConvention = language.defaultNamingConvention,
-            annotationStyle = language.defaultAnnotationStyle,
+            namingConvention = saved?.namingConvention ?: language.defaultNamingConvention,
+            annotationStyle = saved?.annotationStyle ?: language.defaultAnnotationStyle,
             usesExperimentalGoUnionTypes = false,
         )
     }
 
-    fun save(config: JsonToTypeDialogConfig) {
-        settings.jsonToTypeLastLanguage = config.language.name
-        settings.jsonToTypeDefaultNaming = config.namingConvention.name
-        settings.jsonToTypeAnnotationStyle = config.annotationStyle.name
+    fun save(config: JsonToTypeDialogConfig, saveLanguage: Boolean = true) {
+        if (saveLanguage) {
+            settings.jsonToTypeLastLanguage = config.language.name
+            settings.jsonToTypeDefaultNaming = config.namingConvention.name
+            settings.jsonToTypeAnnotationStyle = config.annotationStyle.name
+        }
         settings.jsonToTypeNullableByDefault = config.allowsNullableFields
         settings.jsonToTypeUsesExperimentalGoUnionTypes = config.usesExperimentalGoUnionTypes
     }

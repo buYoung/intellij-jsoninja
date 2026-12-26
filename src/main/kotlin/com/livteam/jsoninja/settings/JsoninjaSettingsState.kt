@@ -9,6 +9,7 @@ import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.project.ProjectManager
 import com.livteam.jsoninja.model.JsonDiffDisplayMode
 import com.livteam.jsoninja.model.JsonFormatState
 import com.livteam.jsoninja.model.JsonIconPack
@@ -19,135 +20,161 @@ import com.livteam.jsoninja.ui.dialog.generateJson.model.SchemaPropertyGeneratio
 @Service(Service.Level.APP)
 class JsoninjaSettingsState {
 
+    @set:Synchronized
     var indentSize: Int
         get() = activeSettings().indentSize
         set(value) {
             activeSettings().indentSize = value
         }
 
+    @set:Synchronized
     var sortKeys: Boolean
         get() = activeSettings().sortKeys
         set(value) {
             activeSettings().sortKeys = value
         }
 
+    @set:Synchronized
     var jsonFormatState: String
         get() = activeSettings().jsonFormatState
         set(value) {
             activeSettings().jsonFormatState = value
         }
 
+    @set:Synchronized
     var iconPack: String
         get() = activeSettings().iconPack
         set(value) {
             activeSettings().iconPack = value
         }
 
+    @set:Synchronized
     var pasteFormatState: String
         get() = activeSettings().pasteFormatState
         set(value) {
             activeSettings().pasteFormatState = value
         }
 
+    @set:Synchronized
     var diffDisplayMode: String
         get() = activeSettings().diffDisplayMode
         set(value) {
             activeSettings().diffDisplayMode = value
         }
 
+    @set:Synchronized
     var diffSortKeys: Boolean
         get() = activeSettings().diffSortKeys
         set(value) {
             activeSettings().diffSortKeys = value
         }
 
+    @set:Synchronized
     var jsonQueryType: String
         get() = activeSettings().jsonQueryType
         set(value) {
             activeSettings().jsonQueryType = value
         }
 
+    @set:Synchronized
     var jsonToTypeLastLanguage: String
         get() = activeSettings().jsonToTypeLastLanguage
         set(value) {
             activeSettings().jsonToTypeLastLanguage = value
         }
 
+    @set:Synchronized
     var jsonToTypeDefaultNaming: String
         get() = activeSettings().jsonToTypeDefaultNaming
         set(value) {
             activeSettings().jsonToTypeDefaultNaming = value
         }
 
+    @set:Synchronized
     var jsonToTypeNullableByDefault: Boolean
         get() = activeSettings().jsonToTypeNullableByDefault
         set(value) {
             activeSettings().jsonToTypeNullableByDefault = value
         }
 
+    @set:Synchronized
     var jsonToTypeAnnotationStyle: String
         get() = activeSettings().jsonToTypeAnnotationStyle
         set(value) {
             activeSettings().jsonToTypeAnnotationStyle = value
         }
 
+    @set:Synchronized
     var jsonToTypeUsesExperimentalGoUnionTypes: Boolean
         get() = activeSettings().jsonToTypeUsesExperimentalGoUnionTypes
         set(value) {
             activeSettings().jsonToTypeUsesExperimentalGoUnionTypes = value
         }
 
+    @set:Synchronized
     var typeToJsonLastLanguage: String
         get() = activeSettings().typeToJsonLastLanguage
         set(value) {
             activeSettings().typeToJsonLastLanguage = value
         }
 
+    @set:Synchronized
     var typeToJsonFieldsMode: String
         get() = activeSettings().typeToJsonFieldsMode
         set(value) {
             activeSettings().typeToJsonFieldsMode = value
         }
 
+    @set:Synchronized
     var typeToJsonIncludesNullableFieldWithNullValue: Boolean
         get() = activeSettings().typeToJsonIncludesNullableFieldWithNullValue
         set(value) {
             activeSettings().typeToJsonIncludesNullableFieldWithNullValue = value
         }
 
+    @set:Synchronized
     var typeToJsonUsesRealisticSampleData: Boolean
         get() = activeSettings().typeToJsonUsesRealisticSampleData
         set(value) {
             activeSettings().typeToJsonUsesRealisticSampleData = value
         }
 
+    @set:Synchronized
     var typeToJsonOutputCount: Int
         get() = activeSettings().typeToJsonOutputCount
         set(value) {
             activeSettings().typeToJsonOutputCount = value
         }
 
+    @set:Synchronized
     var typeToJsonFormatState: String
         get() = activeSettings().typeToJsonFormatState
         set(value) {
             activeSettings().typeToJsonFormatState = value
         }
 
+    @set:Synchronized
     var largeFileThresholdMB: Int
         get() = activeSettings().largeFileThresholdMB
         set(value) {
             activeSettings().largeFileThresholdMB = value
         }
 
+    @set:Synchronized
     var showLargeFileWarning: Boolean
         get() = activeSettings().showLargeFileWarning
         set(value) {
             activeSettings().showLargeFileWarning = value
         }
 
-    private fun activeSettings(): JsoninjaSettingsData {
+    @Synchronized
+    internal fun snapshot(): JsoninjaSettingsData = activeSettings().copy()
+
+    private fun activeSettings(): JsoninjaSettingsData = settingsFor(isSettingsSyncEnabled())
+
+    private fun settingsFor(syncEnabled: Boolean): JsoninjaSettingsData {
         val application = ApplicationManager.getApplication()
-        return if (isSettingsSyncEnabled()) {
+        return if (syncEnabled) {
             application.service<JsoninjaSyncedSettingsState>().settings
         } else {
             application.service<JsoninjaLocalSettingsState>().settings
@@ -155,21 +182,83 @@ class JsoninjaSettingsState {
     }
 
     private fun migrateFromLegacyProjectSettings(project: Project) {
-        val settings = activeSettings()
-        if (settings.hasMigratedProjectSettings) return
-        if (settings.hasCustomSettings()) {
-            settings.hasMigratedProjectSettings = true
-            return
-        }
-
+        if (synchronized(this) { activeSettings().hasMigratedProjectSettings }) return
         val legacySettings = project.service<JsoninjaLegacyProjectSettingsState>()
-        if (!legacySettings.hasCustomSettings()) {
-            settings.hasMigratedProjectSettings = true
-            return
+        val migrated = synchronized(this) { activeSettings().migrateFrom(legacySettings) }
+        // An action update can discover a legacy project on a background thread.
+        if (migrated) notifySettingsChangedLater()
+    }
+
+    internal fun applySettings(
+        syncEnabled: Boolean?,
+        update: JsoninjaSettingsData.() -> Unit,
+        resolveConflict: (Boolean) -> SyncConflictChoice
+    ): Boolean {
+        val preference = JsoninjaSettingsSyncPreferenceState.getInstance()
+        val conflict = synchronized(this) {
+            val currentSync = preference.isSettingsSyncEnabled
+            val current = settingsFor(currentSync)
+            val original = current.copy()
+            if (syncEnabled == null || syncEnabled == currentSync) {
+                current.update()
+                if (current == original) return true
+                return@synchronized null
+            }
+
+            val edited = original.copy().apply(update)
+            val destination = settingsFor(syncEnabled)
+            edited.hasMigratedProjectSettings = edited.hasMigratedProjectSettings || destination.hasMigratedProjectSettings ||
+                    edited.hasCustomSettings()
+            if (destination.hasCustomSettings() && !destination.hasSameValues(edited)) {
+                return@synchronized SyncConflict(syncEnabled, original, destination.copy(), edited)
+            }
+            destination.copySettingsFrom(edited)
+            preference.isSettingsSyncEnabled = syncEnabled
+            null
         }
 
-        settings.copySettingsFrom(legacySettings)
-        settings.hasMigratedProjectSettings = true
+        if (conflict != null) {
+            val choice = resolveConflict(conflict.targetSync)
+            if (choice == SyncConflictChoice.CANCEL) return false
+            synchronized(this) {
+                // Migration or a settings reload may have changed either store during the modal prompt.
+                val destination = settingsFor(conflict.targetSync)
+                if (preference.isSettingsSyncEnabled == conflict.targetSync ||
+                    activeSettings() != conflict.original || destination != conflict.saved
+                ) return false
+                if (choice == SyncConflictChoice.USE_CURRENT) destination.copySettingsFrom(conflict.edited)
+                preference.isSettingsSyncEnabled = conflict.targetSync
+            }
+        }
+        notifySettingsChanged()
+        return true
+    }
+
+    private class SyncConflict(
+        val targetSync: Boolean,
+        val original: JsoninjaSettingsData,
+        val saved: JsoninjaSettingsData,
+        val edited: JsoninjaSettingsData
+    )
+
+    fun notifySettingsChanged() {
+        val application = ApplicationManager.getApplication()
+        if (!application.isDispatchThread) {
+            notifySettingsChangedLater()
+            return
+        }
+        ProjectManager.getInstance().openProjects.forEach { project ->
+            if (!project.isDisposed) {
+                project.messageBus.syncPublisher(JsoninjaSettingsListener.TOPIC).onSettingsChanged(this)
+            }
+        }
+    }
+
+    private fun notifySettingsChangedLater() {
+        val application = ApplicationManager.getApplication()
+        application.invokeLater {
+            if (!application.isDisposed) notifySettingsChanged()
+        }
     }
 
     companion object {
@@ -178,17 +267,8 @@ class JsoninjaSettingsState {
         }
 
         fun setSettingsSyncEnabled(project: Project, isEnabled: Boolean): JsoninjaSettingsState {
-            val instance = getApplicationInstance()
-            val syncPreference = JsoninjaSettingsSyncPreferenceState.getInstance()
-            val currentSettings = instance.activeSettings().copy()
-
-            if (syncPreference.isSettingsSyncEnabled != isEnabled) {
-                syncPreference.isSettingsSyncEnabled = isEnabled
-                instance.activeSettings().copySettingsFrom(currentSettings)
-                instance.activeSettings().hasMigratedProjectSettings = true
-            }
-
-            instance.migrateFromLegacyProjectSettings(project)
+            val instance = getInstance(project)
+            instance.applySettings(isEnabled, {}) { SyncConflictChoice.USE_CURRENT }
             return instance
         }
 
@@ -201,6 +281,8 @@ class JsoninjaSettingsState {
         }
     }
 }
+
+internal enum class SyncConflictChoice { USE_CURRENT, USE_SAVED, CANCEL }
 
 data class JsoninjaSettingsData(
     var indentSize: Int = 2,
@@ -252,6 +334,18 @@ data class JsoninjaSettingsData(
         hasMigratedProjectSettings = settings.hasMigratedProjectSettings
     }
 
+    internal fun migrateFrom(legacy: JsoninjaLegacyProjectSettingsState): Boolean {
+        if (hasMigratedProjectSettings) return false
+        if (hasCustomSettings()) {
+            hasMigratedProjectSettings = true
+            return false
+        }
+        if (!legacy.hasCustomSettings()) return false
+        copySettingsFrom(legacy)
+        hasMigratedProjectSettings = true
+        return true
+    }
+
     fun copySettingsFrom(settings: JsoninjaLegacyProjectSettingsState) {
         indentSize = settings.indentSize
         sortKeys = settings.sortKeys
@@ -259,7 +353,8 @@ data class JsoninjaSettingsData(
         iconPack = settings.iconPack
         pasteFormatState = settings.pasteFormatState
         diffDisplayMode = settings.diffDisplayMode
-        diffSortKeys = settings.diffSortKeys
+        // An absent legacy option used to mean false; keep the new default unless explicitly stored.
+        settings.diffSortKeys?.let { diffSortKeys = it }
         jsonQueryType = settings.jsonQueryType
         jsonToTypeLastLanguage = settings.jsonToTypeLastLanguage
         jsonToTypeDefaultNaming = settings.jsonToTypeDefaultNaming
@@ -276,30 +371,10 @@ data class JsoninjaSettingsData(
         showLargeFileWarning = settings.showLargeFileWarning
     }
 
-    fun hasCustomSettings(): Boolean {
-        val defaultSettings = JsoninjaSettingsData()
-        return indentSize != defaultSettings.indentSize ||
-                sortKeys != defaultSettings.sortKeys ||
-                jsonFormatState != defaultSettings.jsonFormatState ||
-                iconPack != defaultSettings.iconPack ||
-                pasteFormatState != defaultSettings.pasteFormatState ||
-                diffDisplayMode != defaultSettings.diffDisplayMode ||
-                diffSortKeys != defaultSettings.diffSortKeys ||
-                jsonQueryType != defaultSettings.jsonQueryType ||
-                jsonToTypeLastLanguage != defaultSettings.jsonToTypeLastLanguage ||
-                jsonToTypeDefaultNaming != defaultSettings.jsonToTypeDefaultNaming ||
-                jsonToTypeNullableByDefault != defaultSettings.jsonToTypeNullableByDefault ||
-                jsonToTypeAnnotationStyle != defaultSettings.jsonToTypeAnnotationStyle ||
-                jsonToTypeUsesExperimentalGoUnionTypes != defaultSettings.jsonToTypeUsesExperimentalGoUnionTypes ||
-                typeToJsonLastLanguage != defaultSettings.typeToJsonLastLanguage ||
-                typeToJsonFieldsMode != defaultSettings.typeToJsonFieldsMode ||
-                typeToJsonIncludesNullableFieldWithNullValue != defaultSettings.typeToJsonIncludesNullableFieldWithNullValue ||
-                typeToJsonUsesRealisticSampleData != defaultSettings.typeToJsonUsesRealisticSampleData ||
-                typeToJsonOutputCount != defaultSettings.typeToJsonOutputCount ||
-                typeToJsonFormatState != defaultSettings.typeToJsonFormatState ||
-                largeFileThresholdMB != defaultSettings.largeFileThresholdMB ||
-                showLargeFileWarning != defaultSettings.showLargeFileWarning
-    }
+    internal fun hasSameValues(other: JsoninjaSettingsData): Boolean =
+        this == other.copy(hasMigratedProjectSettings = hasMigratedProjectSettings)
+
+    fun hasCustomSettings(): Boolean = this != JsoninjaSettingsData(hasMigratedProjectSettings = hasMigratedProjectSettings)
 }
 
 @State(
@@ -315,8 +390,23 @@ class JsoninjaSyncedSettingsState : PersistentStateComponent<JsoninjaSettingsDat
         return settings
     }
 
+    private var initialized = false
+
+    override fun initializeComponent() {
+        initialized = true
+    }
+
     override fun loadState(state: JsoninjaSettingsData) {
+        val changed = initialized && !settings.hasSameValues(state)
         settings = state
+        if (changed) {
+            val application = ApplicationManager.getApplication()
+            application.invokeLater {
+                if (!application.isDisposed && JsoninjaSettingsState.isSettingsSyncEnabled()) {
+                    application.getServiceIfCreated(JsoninjaSettingsState::class.java)?.notifySettingsChanged()
+                }
+            }
+        }
     }
 }
 
@@ -370,7 +460,7 @@ class JsoninjaLegacyProjectSettingsState : PersistentStateComponent<JsoninjaLega
     var iconPack: String = JsonIconPack.VERSION_3.name
     var pasteFormatState: String = JsonFormatState.PRETTIFY.name
     var diffDisplayMode: String = JsonDiffDisplayMode.WINDOW.name
-    var diffSortKeys: Boolean = false
+    var diffSortKeys: Boolean? = null
     var jsonQueryType: String = JsonQueryType.JAYWAY_JSONPATH.name
     var jsonToTypeLastLanguage: String = SupportedLanguage.KOTLIN.name
     var jsonToTypeDefaultNaming: String = "AUTO"

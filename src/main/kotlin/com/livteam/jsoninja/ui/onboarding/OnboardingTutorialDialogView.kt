@@ -5,8 +5,10 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.colors.EditorColorsListener
 import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.IconLoader
 import com.intellij.ui.JBColor
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBTextArea
 import com.intellij.util.ui.JBFont
@@ -19,11 +21,13 @@ import java.awt.FlowLayout
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.GridLayout
+import java.awt.Image
 import java.awt.RenderingHints
+import java.awt.Toolkit
+import java.net.URL
 import javax.swing.Box
 import javax.swing.BoxLayout
 import javax.swing.Icon
-import javax.swing.ImageIcon
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JPanel
@@ -81,36 +85,23 @@ class OnboardingTutorialDialogView(
         add(afterCard)
     }
 
-    private val stepImageLabel = JBLabel().apply {
+    private val showDetails = JBCheckBox(LocalizationBundle.message("onboarding.tutorial.detail.title")).apply {
         horizontalAlignment = SwingConstants.CENTER
-    }
-
-    private val imageCaptionLabel = JBLabel().apply {
-        font = JBFont.small()
-        foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND
-        horizontalAlignment = SwingConstants.CENTER
-    }
-
-    private val imagePanel = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
-        isOpaque = false
-        add(stepImageLabel, BorderLayout.CENTER)
-        add(imageCaptionLabel, BorderLayout.SOUTH)
+        addActionListener { updateContent() }
     }
 
     private var heroIcon: Icon? = null
+    private var animationUrl: URL? = null
+    private var animation: Image? = null
 
     private val heroImagePanel = object : JPanel() {
         override fun paintComponent(g: Graphics) {
             super.paintComponent(g)
-            val icon = heroIcon ?: return
-            if (icon is ImageIcon) {
-                val image = icon.image ?: return
+            val image = animation
+            if (image != null) {
                 val sourceWidth = image.getWidth(this)
                 val sourceHeight = image.getHeight(this)
-                if (sourceWidth <= 0 || sourceHeight <= 0) {
-                    icon.paintIcon(this, g, 0, 0)
-                    return
-                }
+                if (sourceWidth <= 0 || sourceHeight <= 0) return
                 val scale = minOf(
                     width.toDouble() / sourceWidth.toDouble(),
                     height.toDouble() / sourceHeight.toDouble()
@@ -123,6 +114,7 @@ class OnboardingTutorialDialogView(
                 return
             }
 
+            val icon = heroIcon ?: return
             val sourceWidth = icon.iconWidth
             val sourceHeight = icon.iconHeight
             if (sourceWidth <= 0 || sourceHeight <= 0) {
@@ -187,6 +179,7 @@ class OnboardingTutorialDialogView(
 
     private val detailPanel = JPanel(BorderLayout(0, JBUI.scale(4))).apply {
         isOpaque = false
+        detailTitleLabel.labelFor = detailArea
         add(detailTitleLabel, BorderLayout.NORTH)
         add(detailArea, BorderLayout.CENTER)
     }
@@ -197,7 +190,6 @@ class OnboardingTutorialDialogView(
         add(stepBodyArea)
         add(detailPanel)
         add(beforeAfterPanel)
-        add(imagePanel)
         add(heroPanel)
     }
 
@@ -217,6 +209,7 @@ class OnboardingTutorialDialogView(
     private lateinit var centerPanel: JPanel
 
     init {
+        Disposer.register(parentDisposable) { releaseAnimation() }
         val connection = ApplicationManager.getApplication().messageBus.connect(parentDisposable)
         connection.subscribe(EditorColorsManager.TOPIC, EditorColorsListener { applyTheme() })
         connection.subscribe(LafManagerListener.TOPIC, LafManagerListener { applyTheme() })
@@ -230,6 +223,7 @@ class OnboardingTutorialDialogView(
             val header = JPanel(BorderLayout()).apply {
                 isOpaque = false
                 add(stepTitleLabel, BorderLayout.WEST)
+                add(showDetails, BorderLayout.CENTER)
                 add(stepCounterLabel, BorderLayout.EAST)
             }
 
@@ -283,55 +277,26 @@ class OnboardingTutorialDialogView(
         stepBodyArea.text = stepBodyText
         stepBodyArea.caretPosition = 0
 
-        val hasDetail = !stepDetailText.isNullOrBlank()
         detailArea.text = stepDetailText.orEmpty()
         detailArea.caretPosition = 0
 
-        val hasBeforeAfter = !beforeText.isNullOrBlank() && !afterText.isNullOrBlank()
         beforeArea.text = beforeText.orEmpty()
         beforeArea.caretPosition = 0
         afterArea.text = afterText.orEmpty()
         afterArea.caretPosition = 0
 
-        val imageIcon = loadIcon(imagePath)
-        val hasImage = imageIcon != null
-        val isHeroStep = stepNumber in STEP1_NUMBER..LAST_STEP_NUMBER
-
-        stepBodyArea.isVisible = !isHeroStep
-        detailPanel.isVisible = !isHeroStep && hasDetail
-        beforeAfterPanel.isVisible = !isHeroStep && hasBeforeAfter
-        imagePanel.isVisible = !isHeroStep && hasImage
-        heroPanel.isVisible = isHeroStep
-
-        if (isHeroStep) {
-            heroIcon = imageIcon
-            heroImageCard.isVisible = hasImage
-            heroImageSpacer.isVisible = hasImage
-            heroImagePanel.repaint()
-            heroTitleLabel.text = if (stepNumber == STEP1_NUMBER) {
-                LocalizationBundle.message("onboarding.tutorial.step1.hero.title")
-            } else {
-                stepTitleText
-            }
-            heroDescriptionArea.text = stepBodyText
-            setCenteredParagraph(heroDescriptionArea)
-            heroDescriptionArea.caretPosition = 0
-            stepImageLabel.icon = null
-            imageCaptionLabel.text = ""
-            imageCaptionLabel.isVisible = false
+        setHeroImage(imagePath)
+        heroImagePanel.accessibleContext.accessibleName = imageCaptionText ?: stepTitleText
+        heroImagePanel.accessibleContext.accessibleDescription = stepBodyText
+        heroImagePanel.repaint()
+        heroTitleLabel.text = if (stepNumber == STEP1_NUMBER) {
+            LocalizationBundle.message("onboarding.tutorial.step1.hero.title")
         } else {
-            heroIcon = null
-            heroImageCard.isVisible = true
-            heroImageSpacer.isVisible = true
-            heroImagePanel.repaint()
-            heroTitleLabel.text = ""
-            heroDescriptionArea.text = ""
-            setCenteredParagraph(heroDescriptionArea)
-            stepImageLabel.icon = imageIcon
-            stepImageLabel.text = ""
-            imageCaptionLabel.text = imageCaptionText.orEmpty()
-            imageCaptionLabel.isVisible = hasImage && !imageCaptionText.isNullOrBlank()
+            stepTitleText
         }
+        heroDescriptionArea.text = stepBodyText
+        setCenteredParagraph(heroDescriptionArea)
+        heroDescriptionArea.caretPosition = 0
 
         prevButton.isEnabled = hasPrev
         nextButton.text = LocalizationBundle.message(
@@ -340,7 +305,7 @@ class OnboardingTutorialDialogView(
         nextButton.isEnabled = true
         SwingUtilities.getRootPane(nextButton)?.defaultButton = nextButton
 
-        updateDialogLayout(hasDetail, hasBeforeAfter, hasImage, isHeroStep)
+        updateContent()
     }
 
     fun focusNextButtonIfEnabled() {
@@ -354,7 +319,6 @@ class OnboardingTutorialDialogView(
     private fun applyTheme() {
         val contextHelpForeground = JBUI.CurrentTheme.ContextHelp.FOREGROUND
         stepCounterLabel.foreground = contextHelpForeground
-        imageCaptionLabel.foreground = contextHelpForeground
         heroDescriptionArea.foreground = contextHelpForeground
         heroImageCard.border = createHeroCardBorder()
         beforeCard.border = createBeforeAfterCardBorder()
@@ -366,21 +330,30 @@ class OnboardingTutorialDialogView(
         }
     }
 
-    private fun updateDialogLayout(
-        hasDetail: Boolean,
-        hasBeforeAfter: Boolean,
-        hasImage: Boolean,
-        isHeroStep: Boolean
-    ) {
+    private fun updateContent() {
         if (!::centerPanel.isInitialized) return
+        val hasDetail = detailArea.text.isNotBlank()
+        val hasBeforeAfter = beforeArea.text.isNotBlank() && afterArea.text.isNotBlank()
+        val hasImage = animationUrl != null || heroIcon != null
+        showDetails.isVisible = hasImage && (hasDetail || hasBeforeAfter)
+        val showImage = hasImage && !(showDetails.isVisible && showDetails.isSelected)
+        if (!showImage) {
+            releaseAnimation()
+        } else if (animation == null) {
+            // createImage starts decoding on demand, without ImageIcon's synchronous wait on the EDT.
+            animation = animationUrl?.let { Toolkit.getDefaultToolkit().createImage(it) }
+        }
+        heroPanel.isVisible = showImage
+        stepBodyArea.isVisible = !showImage
+        detailPanel.isVisible = !showImage && hasDetail
+        beforeAfterPanel.isVisible = !showImage && hasBeforeAfter
 
-        val targetHeight = if (isHeroStep) {
-            if (hasImage) HERO_DIALOG_HEIGHT else HERO_DIALOG_HEIGHT_NO_IMAGE
+        val targetHeight = if (showImage) {
+            HERO_DIALOG_HEIGHT
         } else {
             var calculatedHeight = BASE_DIALOG_HEIGHT
             if (hasDetail) calculatedHeight += DETAIL_SECTION_HEIGHT
             if (hasBeforeAfter) calculatedHeight += BEFORE_AFTER_SECTION_HEIGHT
-            if (hasImage) calculatedHeight += IMAGE_SECTION_HEIGHT
             calculatedHeight
         }
 
@@ -405,6 +378,7 @@ class OnboardingTutorialDialogView(
         return JPanel(BorderLayout(0, JBUI.scale(4))).apply {
             isOpaque = false
             border = createBeforeAfterCardBorder()
+            titleLabel.labelFor = textArea
             add(titleLabel, BorderLayout.NORTH)
             add(textArea, BorderLayout.CENTER)
         }
@@ -418,7 +392,9 @@ class OnboardingTutorialDialogView(
             isOpaque = false
             border = JBUI.Borders.empty()
             font = JBFont.regular()
-            alignmentX = 0.0f
+            // A wrapped area can report a line per character before the dialog assigns its width.
+            minimumSize = Dimension(0, 0)
+            alignmentX = Component.CENTER_ALIGNMENT
         }
     }
 
@@ -452,26 +428,26 @@ class OnboardingTutorialDialogView(
         }
     }
 
-    private fun loadIcon(path: String?): Icon? {
-        if (path.isNullOrBlank()) return null
-        if (path.endsWith(".gif", ignoreCase = true)) {
-            val gifUrl = OnboardingTutorialDialogView::class.java.getResource(path) ?: return null
-            return ImageIcon(gifUrl)
-        }
+    private fun setHeroImage(path: String?) {
+        val isGif = path?.endsWith(".gif", ignoreCase = true) == true
+        val url = if (isGif) javaClass.getResource(path) else null
+        if (animationUrl != url) releaseAnimation()
+        animationUrl = url
+        heroIcon = if (path.isNullOrBlank() || isGif) null else IconLoader.findIcon(path, javaClass)
+    }
 
-        return runCatching { IconLoader.getIcon(path, OnboardingTutorialDialogView::class.java) }.getOrNull()
+    private fun releaseAnimation() {
+        animation?.flush()
+        animation = null
     }
 
     companion object {
         private const val DIALOG_WIDTH = 560
         private const val BASE_DIALOG_HEIGHT = 210
         private const val HERO_DIALOG_HEIGHT = 540
-        private const val HERO_DIALOG_HEIGHT_NO_IMAGE = 320
         private const val STEP1_NUMBER = 1
-        private const val LAST_STEP_NUMBER = 10
         private const val DETAIL_SECTION_HEIGHT = 70
         private const val BEFORE_AFTER_SECTION_HEIGHT = 170
-        private const val IMAGE_SECTION_HEIGHT = 260
         private const val HERO_IMAGE_WIDTH = 498
         private const val HERO_IMAGE_HEIGHT = 332
         private const val HERO_DESCRIPTION_WIDTH = 460

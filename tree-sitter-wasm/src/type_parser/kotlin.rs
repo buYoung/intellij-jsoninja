@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use tree_sitter::Node;
 
 use crate::diagnostics::Diagnostic;
-use crate::ir::PrimitiveKind;
-use crate::source::{first_named_child_of_kind, last_path_segment, named_children, span, text_owned};
+use crate::ir::{PrimitiveKind, TypeReference};
+use crate::source::{last_path_segment, named_children, span, text, text_owned};
 
 use super::{
     list_type, map_type, named_type, nullable_type, primitive_type, split_top_level, unknown_type,
@@ -18,48 +18,23 @@ pub(crate) fn parse(
     diagnostics: &mut Vec<Diagnostic>,
     declaration_name: Option<&str>,
 ) -> crate::ir::TypeReference {
-    let raw_text = text_owned(node, source_bytes).replace(' ', "");
-    if raw_text.ends_with('?') {
-        let base_name = raw_text.trim_end_matches('?');
-        return nullable_type(
-            parse_text_fallback(base_name, type_parameter_names, span(node)),
-            span(node),
-        );
-    }
-
     match node.kind() {
-        "type" => named_children(node)
-            .into_iter()
-            .find(|child_node| child_node.kind() != "type_modifiers")
-            .map(|child_node| parse(child_node, source_bytes, type_parameter_names, diagnostics, declaration_name))
-            .unwrap_or_else(|| parse_text_fallback(&raw_text, type_parameter_names, span(node))),
-        "nullable_type" => {
-            let inner_type_node = first_named_child_of_kind(node, "type")
-                .or_else(|| named_children(node).into_iter().find(|child_node| child_node.kind() != "type_modifiers"));
-            inner_type_node.map(|child_node| {
-                nullable_type(
-                    parse(
-                        child_node,
-                        source_bytes,
-                        type_parameter_names,
-                        diagnostics,
-                        declaration_name,
-                    ),
-                    span(node),
-                )
-            }).unwrap_or_else(|| parse_text_fallback(&raw_text, type_parameter_names, span(node)))
-        }
-        "parenthesized_type" => {
-            let inner_type_node = first_named_child_of_kind(node, "type");
-            inner_type_node.map(|child_node| {
-                parse(
-                    child_node,
-                    source_bytes,
-                    type_parameter_names,
-                    diagnostics,
-                    declaration_name,
-                )
-            }).unwrap_or_else(|| unknown_type(node, source_bytes))
+        "type" | "nullable_type" | "parenthesized_type" | "type_projection" => {
+            let inner_type_node = named_children(node).into_iter().find(|child| {
+                !child.is_extra() && !matches!(child.kind(), "type_modifiers" | "variance_modifier")
+            });
+            let Some(inner_node) = inner_type_node else {
+                return parse_text_fallback(text(node, source_bytes), type_parameter_names, span(node));
+            };
+            let mut inner = parse(inner_node, source_bytes, type_parameter_names, diagnostics, declaration_name);
+            if node.kind() != "nullable_type" {
+                return inner;
+            }
+            // The existing IR includes the question mark in a nullable primitive's span.
+            if let TypeReference::Primitive { span: primitive_span, .. } = &mut inner {
+                *primitive_span = span(node);
+            }
+            nullable_type(inner, span(node))
         }
         "user_type" | "non_nullable_type" => parse_user_type(
             node,
@@ -68,25 +43,6 @@ pub(crate) fn parse(
             diagnostics,
             declaration_name,
         ),
-        "type_projection" => {
-            let inner_type_node = first_named_child_of_kind(node, "type")
-                .or_else(|| {
-                    named_children(node)
-                        .into_iter()
-                        .find(|child_node| child_node.kind() != "variance_modifier")
-                });
-            inner_type_node
-                .map(|child_node| {
-                    parse(
-                        child_node,
-                        source_bytes,
-                        type_parameter_names,
-                        diagnostics,
-                        declaration_name,
-                    )
-                })
-                .unwrap_or_else(|| parse_text_fallback(&raw_text, type_parameter_names, span(node)))
-        }
         "function_type" => unknown_type_with_message(
             "kotlin.type.function",
             "Function types are not normalized in the current IR.".to_string(),
@@ -114,7 +70,8 @@ fn parse_user_type(
     declaration_name: Option<&str>,
 ) -> crate::ir::TypeReference {
     let full_name = text_owned(node, source_bytes).replace(' ', "");
-    let simple_name = last_path_segment(&strip_generic_type_arguments(&full_name));
+    let base_name = strip_generic_type_arguments(&full_name);
+    let simple_name = last_path_segment(&base_name);
     let type_arguments = named_children(node)
         .into_iter()
         .find(|child_node| child_node.kind() == "type_arguments")
@@ -147,7 +104,7 @@ fn parse_user_type(
             map_type(key_type, value_type, span(node))
         }
         _ => parse_named_or_primitive(
-            &simple_name,
+            &base_name,
             type_arguments,
             type_parameter_names,
             span(node),
@@ -171,9 +128,22 @@ fn parse_named_or_primitive(
     type_span: crate::ir::Span,
 ) -> crate::ir::TypeReference {
     let simple_name = last_path_segment(raw_name);
+    let array_element = match simple_name.as_str() {
+        "ByteArray" | "ShortArray" | "IntArray" | "LongArray"
+        | "UByteArray" | "UShortArray" | "UIntArray" | "ULongArray" => Some(PrimitiveKind::Integer),
+        "FloatArray" | "DoubleArray" => Some(PrimitiveKind::Decimal),
+        "BooleanArray" => Some(PrimitiveKind::Boolean),
+        "CharArray" => Some(PrimitiveKind::String),
+        _ => None,
+    };
+    if let Some(kind) = array_element {
+        return list_type(primitive_type(kind, type_span.clone()), type_span);
+    }
     let primitive_kind = match simple_name.as_str() {
         "String" | "Char" => Some(PrimitiveKind::String),
         "Boolean" => Some(PrimitiveKind::Boolean),
+        "BigInteger" if raw_name == "java.math.BigInteger" ||
+            (raw_name == "BigInteger" && !type_parameter_names.contains(raw_name)) => Some(PrimitiveKind::Integer),
         "Byte" | "Short" | "Int" | "Long" | "UByte" | "UShort" | "UInt" | "ULong" => {
             Some(PrimitiveKind::Integer)
         }
@@ -249,4 +219,20 @@ fn parse_text_fallback(
     }
 
     parse_named_or_primitive(normalized_text, Vec::new(), type_parameter_names, type_span)
+}
+
+#[cfg(all(test, feature = "language-grammars"))]
+#[test]
+fn kotlin_generated_big_integer_fields_parse_back_as_integers() {
+    use crate::analyzer::analyze_source;
+    use crate::language::SupportedLanguage;
+
+    let result = analyze_source(SupportedLanguage::Kotlin,
+        "data class Root(val id: java.math.BigInteger, val huge: List<java.math.BigInteger>)\n",
+    ).unwrap();
+    assert!(result.diagnostics.is_empty(), "{result:?}");
+    let fields = &result.declarations[0].fields;
+    assert!(matches!(fields[0].type_reference, TypeReference::Primitive { primitive: PrimitiveKind::Integer, .. }));
+    assert!(matches!(&fields[1].type_reference, TypeReference::List { element_type, .. }
+        if matches!(element_type.as_ref(), TypeReference::Primitive { primitive: PrimitiveKind::Integer, .. })));
 }

@@ -18,6 +18,7 @@ class CloseTabAction : DumbAwareAction(
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         val panel = JsonHelperActionUtils.getPanel(e) ?: return
+        if (project.isDisposed || panel.isDisposed) return
         val presenter = panel.presenter.getTabsPresenter()
 
         if (presenter.canCloseCurrentTab()) {
@@ -29,7 +30,7 @@ class CloseTabAction : DumbAwareAction(
 
     override fun update(e: AnActionEvent) {
         val panel = JsonHelperActionUtils.getPanel(e)
-        if (e.project == null || panel == null) {
+        if (e.project?.isDisposed != false || panel == null || panel.isDisposed) {
             e.presentation.isEnabled = false
             return
         }

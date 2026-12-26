@@ -9,6 +9,7 @@ pub enum WasmErrorCode {
     QueryFailed = 6,
     AllocationFailed = 7,
     InternalError = 8,
+    OutputTooLarge = 9,
 }
 
 #[derive(Debug)]

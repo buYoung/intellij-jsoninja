@@ -1,3 +1,4 @@
+import java.security.MessageDigest
 import org.jetbrains.changelog.Changelog
 import org.jetbrains.changelog.markdownToHTML
 import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
@@ -66,6 +67,18 @@ fun captureCommandOutput(
     }
 
     return outputText
+}
+
+// Build plugins use a separate classpath from the plugin distribution.
+buildscript {
+    dependencies {
+        constraints {
+            add("classpath", "com.fasterxml.jackson.core:jackson-core:2.21.10")
+            add("classpath", "com.fasterxml.jackson.core:jackson-databind:2.21.10")
+            add("classpath", "org.jsoup:jsoup:1.23.2")
+            add("classpath", "org.freemarker:freemarker:2.3.35")
+        }
+    }
 }
 
 plugins {
@@ -165,7 +178,7 @@ configurations.configureEach {
         if ((requested.group == "com.fasterxml.jackson.core" && requested.name in setOf("jackson-core", "jackson-databind")) ||
             (requested.group == "com.fasterxml.jackson.module" && requested.name == "jackson-module-kotlin")
         ) {
-            useVersion(libs.versions.jackson.databind.get())
+            useVersion(libs.versions.jackson2.get())
             because("Keep Jackson 2 core, databind, and Kotlin module on the patched catalog version across configurations.")
         }
     }
@@ -212,7 +225,10 @@ val buildTreeSitterWasm = tasks.register<Exec>("buildTreeSitterWasm") {
     onlyIf { !skipWasmBuild.get() }
 
     workingDir = treeSitterWasmProjectDirectory.asFile
-    commandLine(cargoExecutable, "build", "--target", treeSitterWasmTarget, "--release")
+    commandLine(cargoExecutable, "build", "--locked", "--target", treeSitterWasmTarget, "--release")
+
+    // Cargo owns incremental compilation, including changes to rustc, the C compiler and WASI flags.
+    outputs.upToDateWhen { false }
 
     inputs.files(fileTree(treeSitterWasmProjectDirectory.dir("src")))
     inputs.files(
@@ -247,9 +263,23 @@ val copyWasmToResources = tasks.register<Copy>("copyWasmToResources") {
     }
 }
 
-if (!skipWasmBuild.get()) {
-    tasks.named("processResources") {
+tasks.named("processResources") {
+    if (!skipWasmBuild.get()) {
         dependsOn(copyWasmToResources)
+    } else {
+        // CI supplies one shared WASM artifact for all OS test jobs.
+        val wasm = treeSitterWasmResourceFile.asFile
+        val expectedHash = providers.gradleProperty("wasmSha256")
+        inputs.file(wasm)
+        inputs.property("wasmSha256", expectedHash.orElse(""))
+        doFirst {
+            check(wasm.length() > 0) { "Missing tree-sitter WASM module: $wasm" }
+            expectedHash.orNull?.let { expected ->
+                val actual = MessageDigest.getInstance("SHA-256").digest(wasm.readBytes())
+                    .joinToString("") { "%02x".format(it) }
+                check(actual == expected) { "Unexpected tree-sitter WASM checksum" }
+            }
+        }
     }
 }
 
@@ -359,6 +389,12 @@ kover {
 tasks {
     wrapper {
         gradleVersion = providers.gradleProperty("gradleVersion").get()
+        distributionSha256Sum = providers.gradleProperty("gradleDistributionSha256").get()
+    }
+
+    test {
+        // The IDE test runtime may not contain jdk.compiler. Use the project's JDK for generated sources.
+        systemProperty("jsoninja.test.javac", compileJava.get().javaCompiler.get().executablePath.asFile.absolutePath)
     }
 
     val verifiedPluginArchive = providers.gradleProperty("verifiedPluginArchive").orNull
@@ -369,6 +405,9 @@ tasks {
         }
         verifyPlugin {
             archiveFile.set(suppliedArchive)
+        }
+        verifyPluginSignature {
+            inputArchiveFile.set(suppliedArchive)
         }
         publishPlugin {
             archiveFiles.setFrom(suppliedArchive)
@@ -381,48 +420,10 @@ tasks {
         }
     }
 
-    // -----------------------------------------------------------
-    // Custom Deep Clean Task
-    // Usage: ./gradlew deepClean --no-daemon
-    // -----------------------------------------------------------
-    register<Task>("deepClean") {
+    register<Delete>("deepClean") {
         group = "build"
-        description = "Deletes build directory, local .gradle directory, and attempts to clear global Gradle caches."
-        doLast {
-            // 1. Clean Project Build Directory (Standard clean)
-            val buildDir = layout.buildDirectory.get().asFile
-            if (buildDir.exists()) {
-                buildDir.deleteRecursively()
-                println("[Clean] Deleted project build directory: ${buildDir.absolutePath}")
-            }
-
-            // 2. Clean Project Local .gradle Directory
-            val projectDotGradle = file(".gradle")
-            if (projectDotGradle.exists()) {
-                projectDotGradle.deleteRecursively()
-                println("[Clean] Deleted project .gradle directory: ${projectDotGradle.absolutePath}")
-            }
-
-            // 3. Clean Global ~/.gradle/caches (Use with caution)
-            val userHome = System.getProperty("user.home")
-            val globalCaches = File(userHome, ".gradle/caches")
-
-            println("\n[Warning] Attempting to delete global Gradle caches at: ${globalCaches.absolutePath}")
-            println("Note: This may fail if the Gradle Daemon is running. Use '--no-daemon' to improve success rate.")
-
-            if (globalCaches.exists()) {
-                try {
-                    // Try to delete. This might throw exception if files are locked.
-                    globalCaches.deleteRecursively()
-                    println("[Clean] Successfully deleted global Gradle caches.")
-                } catch (e: Exception) {
-                    println("[Error] Failed to fully delete global caches (files might be locked): ${e.message}")
-                    println("Tip: Try running './gradlew deepClean --no-daemon'")
-                }
-            } else {
-                println("[Clean] Global cache directory does not exist or was already removed.")
-            }
-        }
+        description = "Delete this project's build output and local Gradle state."
+        delete(layout.buildDirectory, layout.projectDirectory.dir(".gradle"))
     }
 }
 

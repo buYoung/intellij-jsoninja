@@ -20,6 +20,7 @@ import com.intellij.openapi.fileTypes.UnknownFileType
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Disposer
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.EditorTextField
@@ -49,7 +50,6 @@ import javax.swing.DefaultComboBoxModel
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JPanel
-import javax.swing.SwingUtilities
 import javax.swing.event.DocumentEvent as SwingDocumentEvent
 import javax.swing.table.DefaultTableModel
 
@@ -97,6 +97,9 @@ class LoadJsonFromApiDialogView(
         foreground = NamedColorUtil.getErrorForeground()
         border = JBUI.Borders.empty(4, 0)
     }
+    private val resetHistoryButton = JButton(LocalizationBundle.message("dialog.load.json.api.history.reset")).apply {
+        isVisible = false
+    }
     private val openErrorResponseButton = JButton(LocalizationBundle.message("dialog.load.json.api.open.error.tab")).apply {
         isVisible = false
     }
@@ -122,6 +125,31 @@ class LoadJsonFromApiDialogView(
         onHistoryUrlSelectedCallback = callback
     }
 
+    fun setOnHistoryResetRequested(callback: () -> Unit) {
+        resetHistoryButton.addActionListener { callback() }
+    }
+
+    fun setHistoryResetVisible(visible: Boolean) {
+        resetHistoryButton.isVisible = visible
+        onLayoutChangedCallback?.invoke()
+    }
+
+    fun confirmHistoryReset(unreadable: Boolean): Boolean = confirmHistoryAction(
+        if (unreadable) LocalizationBundle.message("dialog.load.json.api.history.reset.confirm")
+        else LocalizationBundle.message("dialog.load.json.api.history.clear.confirm"),
+        resetHistoryButton.text,
+    )
+
+    fun confirmIncompleteRequest(): Boolean = confirmHistoryAction(
+        LocalizationBundle.message("dialog.load.json.api.history.incomplete"),
+        LocalizationBundle.message("dialog.load.json.api.history.send"),
+    )
+
+    private fun confirmHistoryAction(message: String, action: String): Boolean = Messages.showDialog(
+        project, message, LocalizationBundle.message("dialog.load.json.api.title"),
+        arrayOf(action, Messages.getCancelButton()), 1, Messages.getWarningIcon(),
+    ) == 0
+
     fun setOnCurlPasted(callback: (String) -> Unit) {
         onCurlPastedCallback = callback
     }
@@ -131,6 +159,8 @@ class LoadJsonFromApiDialogView(
     }
 
     fun getRequestUrlComponent(): JComponent = requestUrlTextField
+
+    fun getHeadersComponent(): JComponent = headersTable
 
     fun getBasicUsernameComponent(): JComponent = basicUsernameTextField
 
@@ -151,11 +181,11 @@ class LoadJsonFromApiDialogView(
     }
 
     fun getBasicUsernameText(): String {
-        return basicUsernameTextField.text.trim()
+        return basicUsernameTextField.text
     }
 
     fun getBasicPasswordText(): String {
-        return String(basicPasswordTextField.password).trim()
+        return String(basicPasswordTextField.password)
     }
 
     fun getBearerTokenText(): String {
@@ -166,15 +196,14 @@ class LoadJsonFromApiDialogView(
         return requestBodyEditorTextField.text
     }
 
+    fun commitHeaderEdit(): Boolean = !headersTable.isEditing || headersTable.cellEditor?.stopCellEditing() == true
+
     fun getHeaders(): List<ApiHeaderEntry> {
-        if (headersTable.isEditing) {
-            headersTable.cellEditor?.stopCellEditing()
-        }
         val result = mutableListOf<ApiHeaderEntry>()
         for (row in 0 until headersTableModel.rowCount) {
-            val name = headersTableModel.getValueAt(row, 0)?.toString()?.trim().orEmpty()
-            val value = headersTableModel.getValueAt(row, 1)?.toString()?.trim().orEmpty()
-            if (name.isNotEmpty()) {
+            val name = headersTableModel.getValueAt(row, 0)?.toString()?.trim(' ', '\t').orEmpty()
+            val value = headersTableModel.getValueAt(row, 1)?.toString()?.trim(' ', '\t').orEmpty()
+            if (name.isNotEmpty() || value.isNotEmpty()) {
                 result += ApiHeaderEntry(name, value)
             }
         }
@@ -215,15 +244,12 @@ class LoadJsonFromApiDialogView(
         }
     }
 
-    fun setSecretCredentials(basicPassword: String, bearerToken: String) {
+    internal fun setSecretCredentials(secrets: ApiStoredSecrets) {
         isApplyingProgrammatically = true
         try {
-            if (basicPassword.isNotEmpty() || getSelectedAuthorizationType() == ApiAuthorizationType.BASIC) {
-                basicPasswordTextField.text = basicPassword
-            }
-            if (bearerToken.isNotEmpty() || getSelectedAuthorizationType() == ApiAuthorizationType.BEARER) {
-                bearerTokenField.text = bearerToken
-            }
+            basicUsernameTextField.text = secrets.basicUsername
+            basicPasswordTextField.text = secrets.basicPassword
+            bearerTokenField.text = secrets.bearerToken
         } finally {
             isApplyingProgrammatically = false
         }
@@ -233,6 +259,7 @@ class LoadJsonFromApiDialogView(
         listOf(requestRow, authorizationRow, basicUsernameRow, basicPasswordRow, bearerTokenRow, headersRow, requestBodyRow)
             .forEach { it.enabled(!isLoading) }
         headersTable.isEnabled = !isLoading
+        resetHistoryButton.isEnabled = !isLoading
         if (isLoading) {
             loadingIcon.isVisible = true
             loadingIcon.resume()
@@ -292,12 +319,19 @@ class LoadJsonFromApiDialogView(
         requestUrlComboBox = ComboBox<String>().apply {
             isEditable = true
         }
-        requestUrlTextField = (requestUrlComboBox.editor.editorComponent as? JBTextField)
-            ?: JBTextField().also { fallbackField ->
-                requestUrlComboBox.editor = object : javax.swing.plaf.basic.BasicComboBoxEditor() {
-                    override fun createEditorComponent() = fallbackField
+        requestUrlTextField = object : JBTextField() {
+            // Intercept a whole paste before Swing replaces the URL or flattens multiline input.
+            override fun replaceSelection(content: String?) {
+                if (!isApplyingProgrammatically && content != null && CurlCommandParser.looksLikeCurl(content)) {
+                    if (!isDisposed && isEditable && isEnabled) onCurlPastedCallback?.invoke(content)
+                    return
                 }
+                super.replaceSelection(content)
             }
+        }
+        requestUrlComboBox.editor = object : javax.swing.plaf.basic.BasicComboBoxEditor() {
+            override fun createEditorComponent() = requestUrlTextField
+        }
         requestUrlTextField.emptyText.text = LocalizationBundle.message("dialog.load.json.api.url.placeholder")
 
         authorizationTypeComboBox = ComboBox(ApiAuthorizationType.entries.toTypedArray()).apply {
@@ -368,6 +402,7 @@ class LoadJsonFromApiDialogView(
             isOpaque = false
             add(loadingIcon)
             add(summaryLabel)
+            add(resetHistoryButton)
         }
 
         val footer = panel {
@@ -412,6 +447,9 @@ class LoadJsonFromApiDialogView(
             putClientProperty("terminateEditOnFocusLost", true)
             emptyText.text = ""
         }
+        headersTable.addPropertyChangeListener("tableCellEditor") { event ->
+            if (!isApplyingProgrammatically && event.newValue != null) onInputsChangedCallback?.invoke()
+        }
         headersTableModel.addTableModelListener {
             if (!isApplyingProgrammatically) {
                 onInputsChangedCallback?.invoke()
@@ -435,7 +473,6 @@ class LoadJsonFromApiDialogView(
                         headersTableModel.removeRow(rowIndex)
                     }
                 }
-                onInputsChangedCallback?.invoke()
             }
             .createPanel()
             .apply {
@@ -496,8 +533,8 @@ class LoadJsonFromApiDialogView(
             onInputsChangedCallback?.invoke()
         }
 
-        requestUrlComboBox.addActionListener {
-            if (isApplyingProgrammatically) return@addActionListener
+        requestUrlComboBox.addActionListener { event ->
+            if (isApplyingProgrammatically || event.actionCommand == "comboBoxEdited") return@addActionListener
             val selected = requestUrlComboBox.selectedItem as? String ?: return@addActionListener
             if (selected.isNotBlank() && requestUrlComboBox.selectedIndex >= 0) {
                 onHistoryUrlSelectedCallback?.invoke(selected)
@@ -510,22 +547,6 @@ class LoadJsonFromApiDialogView(
             onInputsChangedCallback?.invoke()
         }
 
-        requestUrlTextField.document.addDocumentListener(object : DocumentAdapter() {
-            override fun textChanged(event: SwingDocumentEvent) {
-                if (isApplyingProgrammatically) return
-                val rawText = requestUrlTextField.text
-                if (CurlCommandParser.looksLikeCurl(rawText)) {
-                    SwingUtilities.invokeLater {
-                        if (!isDisposed && !isApplyingProgrammatically && CurlCommandParser.looksLikeCurl(requestUrlTextField.text)) {
-                            onCurlPastedCallback?.invoke(requestUrlTextField.text)
-                        }
-                    }
-                    return
-                }
-                onInputsChangedCallback?.invoke()
-            }
-        })
-
         val inputListener = object : DocumentAdapter() {
             override fun textChanged(event: SwingDocumentEvent) {
                 if (!isApplyingProgrammatically) {
@@ -533,7 +554,7 @@ class LoadJsonFromApiDialogView(
                 }
             }
         }
-        listOf(basicUsernameTextField, basicPasswordTextField, bearerTokenField)
+        listOf(requestUrlTextField, basicUsernameTextField, basicPasswordTextField, bearerTokenField)
             .forEach { it.document.addDocumentListener(inputListener) }
 
         requestBodyEditorTextField.addDocumentListener(object : DocumentListener {

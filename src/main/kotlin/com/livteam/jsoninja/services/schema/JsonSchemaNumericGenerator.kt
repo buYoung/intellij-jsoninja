@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.BigIntegerNode
 import com.fasterxml.jackson.databind.node.DecimalNode
 import com.intellij.openapi.progress.ProgressManager
+import com.livteam.jsoninja.LocalizationBundle
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.math.RoundingMode
@@ -46,6 +47,14 @@ internal object JsonSchemaNumericGenerator {
             throw JsonSchemaGenerationException("Unable to satisfy multipleOf with the given bounds.", jsonPointer)
         }
 
+        if (!isInteger && multipleOfValue == null && lowerBound != null && upperBound != null &&
+            lowerBound.compareTo(upperBound) == 0
+        ) return lowerBound
+
+        // Scale alignment, integer conversion and division can expand a short exponent into a huge allocation.
+        if (listOfNotNull(lowerBound, upperBound, multipleOfValue).any { it.scale() !in -10_000..10_000 }) {
+            throw JsonSchemaGenerationException(LocalizationBundle.message("dialog.generate.json.schema.too.large"), jsonPointer)
+        }
         val step = when {
             isInteger && multipleOfValue != null -> integerStep(multipleOfValue)
             isInteger -> BigDecimal.ONE

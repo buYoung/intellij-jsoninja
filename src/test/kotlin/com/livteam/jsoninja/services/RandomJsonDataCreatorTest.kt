@@ -105,7 +105,7 @@ class RandomJsonDataCreatorTest : BasePlatformTestCase() {
         val jsonNode = objectMapper.readTree(jsonString)
 
         // Check that no property is an object or array (depth limit)
-        jsonNode.fields().forEach { (_, value) ->
+        jsonNode.properties().forEach { (_, value) ->
             assertFalse("Properties should not be objects at max depth", value.isObject && value.size() > 0)
             assertFalse("Properties should not be arrays at max depth", value.isArray && value.size() > 0)
         }

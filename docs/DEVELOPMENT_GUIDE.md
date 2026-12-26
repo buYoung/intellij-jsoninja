@@ -1,24 +1,47 @@
 # JSONinja 개발 가이드
 
-이 문서는 개발 환경 설정, 코딩 컨벤션, 기능 구현, 빌드/배포, 문제 해결을 다룹니다.
-디렉토리/패키지 구조와 주요 컴포넌트 목록은 [PROJECT_STRUCTURE.md](./PROJECT_STRUCTURE.md)를 참고하세요.
+JSONinja를 소스에서 빌드하고 샌드박스 IDE에서 실행하는 방법과 기능별 구현 예시를 정리했습니다. 디렉터리와 주요 컴포넌트는 [프로젝트 구조](./PROJECT_STRUCTURE.md)를 참고하세요.
 
 ## 1. 개발 환경 설정
 
-### 1.1 필수 요구사항
-- JDK 17 (Gradle `jvmToolchain(17)` 기준)
-- IntelliJ IDEA (Community 또는 Ultimate)
-- IntelliJ Platform 2024.3 (`IC`), 지원 빌드 범위 `243` ~ `263.*`
+### 1.1 빌드 환경
 
-> Kotlin(2.3.x)과 Gradle(8.14.x)은 별도 설치가 필요 없습니다. Kotlin은 IntelliJ Platform Gradle Plugin이 관리하며, Gradle은 프로젝트에 포함된 래퍼(`./gradlew`)를 사용합니다. 정확한 버전은 `gradle.properties`와 `gradle/libs.versions.toml`에서 확인하세요.
+JDK 21을 준비하세요. Kotlin과 Gradle은 별도로 설치할 필요가 없습니다.
+
+| 항목 | 프로젝트 설정 | 확인할 파일 |
+| --- | --- | --- |
+| JVM 도구 체인 | JDK 21 (`jvmToolchain(21)`) | [build.gradle.kts](../build.gradle.kts) |
+| Kotlin JVM 플러그인 | 2.4.21, 언어 및 API 버전 2.0 | [버전 카탈로그](../gradle/libs.versions.toml), [build.gradle.kts](../build.gradle.kts) |
+| Gradle | 9.9.4, 저장소의 `./gradlew` 사용 | [래퍼 설정](../gradle/wrapper/gradle-wrapper.properties) |
+| IntelliJ Platform Gradle Plugin | 2.20.1 | [버전 카탈로그](../gradle/libs.versions.toml) |
+| 개발 대상 IDE | IntelliJ IDEA Community (`IC`) 2024.3 | [gradle.properties](../gradle.properties) |
+
+플러그인의 최소 IDE 빌드는 `243`입니다. [빌드 설정](../build.gradle.kts)에서 `untilBuild`를 지정하지 않으므로 선언상 상한은 없습니다. 이후 모든 IDE 버전에서 동작을 검증했다는 뜻은 아닙니다.
 
 ### 1.2 프로젝트 설정
-1. 프로젝트 클론:
+
+1. 저장소를 복제하고 프로젝트 루트로 이동하세요. 아래 Gradle 명령은 모두 이 디렉터리에서 실행합니다.
    ```bash
    git clone https://github.com/buYoung/intellij-jsoninja.git
+   cd intellij-jsoninja
    ```
-2. IntelliJ IDEA에서 프로젝트 열기
-3. Gradle 동기화 실행
+2. IntelliJ IDEA에서 프로젝트를 열고 Gradle JVM을 JDK 21로 지정한 뒤 Gradle을 동기화하세요.
+3. Kotlin 코드의 컴파일 여부는 `./gradlew compileKotlin`으로 확인하세요. 플러그인을 빌드하거나 샌드박스에서 실행하려면 다음 단계에서 WASM 도구도 준비하세요.
+
+### 1.3 타입 변환용 WASM 빌드 준비
+
+기본 빌드는 타입 선언을 분석하는 tree-sitter 모듈을 Rust 소스에서 만듭니다. `rustup`과 `cargo`를 설치한 후 `rustup target add wasm32-wasip1`로 대상 플랫폼을 추가하세요.
+
+WASI SDK를 준비하고 Gradle을 실행하는 환경에서 다음 변수를 설정하세요. 경로는 SDK 설치 디렉터리를 기준으로 한 예시입니다. [CI 설정](../.github/scripts/setup-wasi.sh)에서도 같은 변수를 사용합니다.
+
+| 환경 변수 | 지정할 값 |
+| --- | --- |
+| `CC_wasm32_wasip1` | `bin/clang`의 절대 경로 |
+| `AR_wasm32_wasip1` | `bin/llvm-ar`의 절대 경로 |
+| `WASI_SYSROOT` | `share/wasi-sysroot`의 절대 경로 |
+| `CFLAGS_wasm32_wasip1` | `--sysroot=` 뒤에 `WASI_SYSROOT`와 같은 절대 경로를 붙인 값 |
+
+`./gradlew checkWasmPrerequisites`로 Gradle에서 Cargo와 Rust 타깃을 찾을 수 있는지 확인하세요. 모듈만 따로 빌드하려면 `tree-sitter-wasm/`에서 `cargo build --locked --target wasm32-wasip1 --release`를 실행하세요. `--locked`는 `Cargo.lock`을 변경해야 하는 경우 빌드를 중단합니다.
 
 ## 2. 코딩 컨벤션
 
@@ -45,7 +68,7 @@
 주요 로직은 `services` 패키지의 서비스 클래스가 담당하며, 대부분 `Project` 레벨 서비스로 등록되어 있습니다.
 
 ### 3.1 JSON Formatting (Prettify/Uglify)
-`JsonFormatterService`를 사용하여 JSON을 포맷팅합니다. 포맷 종류는 `JsonFormatState`로 지정합니다(`PRETTIFY`, `PRETTIFY_SORTED`, `PRETTIFY_COMPACT`, `UGLIFY`).
+`JsonFormatterService.formatJson`에 `JsonFormatState`를 전달합니다. 포맷에 실패하면 원본 문자열을 반환합니다.
 
 ```kotlin
 val service = project.service<JsonFormatterService>()
@@ -73,7 +96,7 @@ val service = project.service<JsonFormatterService>()
 val escapedJson = service.escapeJson(jsonString)
 
 // Unescape
-val unescapedJson = service.unescapeJson(escapedJsonString)
+val unescapedJson = service.unescapeJson(escapedJson)
 ```
 
 ### 3.3 JSON Query (JsonPath/JMESPath/jq)
@@ -81,12 +104,12 @@ val unescapedJson = service.unescapeJson(escapedJsonString)
 
 ```kotlin
 val queryService = project.service<JsonQueryService>()
-// 결과 JSON 문자열 반환 (실패 시 null)
+// Jayway JsonPath를 선택한 경우. 결과는 JSON 문자열이며 쿼리 오류 시 null입니다.
 val result = queryService.query(jsonString, "$.store.book[*].author")
 ```
 
 ### 3.4 타입 변환 (JSON ↔ 타입 코드)
-타입 변환은 `services/typeConversion` 패키지가 담당합니다. tree-sitter WASM 런타임(`services/treesitter`)으로 타입 선언을 파싱하며, 지원 언어는 `model/SupportedLanguage`로 정의됩니다.
+타입 변환은 `services/typeConversion` 패키지가 담당합니다. tree-sitter WASM 런타임(`services/treesitter`)으로 타입 선언을 파싱하며, 지원하는 11개 언어와 형식은 [SupportedLanguage](../src/main/kotlin/com/livteam/jsoninja/model/SupportedLanguage.kt)에 정의합니다.
 
 - JSON → 타입 코드: `JsonToTypeConversionService`
 - 타입 코드 → JSON: `TypeToJsonGenerationService`
@@ -96,13 +119,12 @@ val result = queryService.query(jsonString, "$.store.book[*].author")
 
 ## 4. 테스트 작성 가이드
 
-- IntelliJ Platform 테스트 프레임워크를 사용합니다. 테스트 클래스는 `BasePlatformTestCase`를 상속합니다.
-- 테스트 러너는 JUnit 4 입니다.
+- 단위 테스트는 JUnit 4를 사용합니다. IDE 프로젝트나 서비스가 필요한 테스트는 IntelliJ Platform 테스트 프레임워크의 `BasePlatformTestCase`를 상속합니다.
 - 테스트 코드는 `src/test/kotlin` 아래에 메인 패키지와 동일한 구조로 배치합니다.
-- 테스트 케이스 명명: `should_ExpectedBehavior_When_StateUnderTest` 또는 한글 명명 허용
+- `BasePlatformTestCase`에서는 `testSingleArrayResult`처럼 `test`로 시작하는 메서드를 작성합니다. 일반 JUnit 4 테스트에는 `@Test`를 붙입니다.
 - 커버리지는 Kover 플러그인으로 측정합니다.
 
-## 5. 빌드 및 배포
+## 5. 빌드와 샌드박스 실행
 
 ### 5.1 로컬 빌드
 ```bash
@@ -118,16 +140,17 @@ val result = queryService.query(jsonString, "$.store.book[*].author")
 ```bash
 ./gradlew buildPlugin
 ```
-생성된 플러그인 파일은 `build/distributions/` 디렉토리에서 확인할 수 있습니다.
+빌드가 끝나면 `build/distributions/`에서 설치용 ZIP 파일을 확인하세요.
 
-> 타입 변환 기능에 필요한 tree-sitter WASM 바이너리는 빌드 시 `processResources` 단계에서 준비됩니다(`checkWasmPrerequisites`, `buildTreeSitterWasm`, `copyWasmToResources` 태스크). WASM 빌드 도구가 없는 환경에서는 해당 태스크의 사전 요구사항 안내를 확인하세요.
+기본 빌드에서 `processResources`는 `checkWasmPrerequisites` → `buildTreeSitterWasm` → `copyWasmToResources` 순으로 모듈을 준비합니다. 마지막 단계에서 `src/main/resources/wasm/tree-sitter/tree-sitter.wasm`으로 복사하므로 Cargo를 따로 실행할 필요는 없습니다.
 
 ## 6. 문제 해결
 
 ### 6.1 일반적인 문제
-- Gradle 동기화 실패: `./gradlew deepClean --no-daemon` 실행 후 재시도
-- IDE 버전 호환성 문제: `gradle.properties`의 `platformVersion` 및 `pluginSinceBuild`/`pluginUntilBuild` 확인
+- Gradle 동기화 실패: `./gradlew --version`의 JVM과 IDE의 Gradle JVM 설정을 확인하세요. 빌드 결과만 지우려면 `./gradlew clean`을 실행하세요. `deepClean`은 이 프로젝트의 `build/`와 `.gradle/`을 모두 삭제하므로 로컬 Gradle 상태까지 초기화해야 할 때만 사용하세요.
+- WASM 빌드 실패: `rustup target list --installed`에 `wasm32-wasip1`이 있는지, Gradle이 실행되는 환경에서 1.3절의 도구와 경로를 찾을 수 있는지 확인하세요.
+- IDE 버전 호환성 문제: `gradle.properties`의 `platformVersion`은 개발 대상이고 `pluginSinceBuild`는 설치 가능한 최소 빌드입니다. 사용 중인 IDE의 빌드 번호와 필요한 모듈을 [plugin.xml](../src/main/resources/META-INF/plugin.xml)의 의존성과 함께 확인하세요.
 
 ### 6.2 디버깅
-- IDE 로그 확인: Help > Show Log in Explorer
+- IDE 로그 확인: **Help** 메뉴에서 **Show Log**로 시작하는 항목 선택
 - 디버그 모드로 플러그인 실행: `./gradlew runIde --debug-jvm`

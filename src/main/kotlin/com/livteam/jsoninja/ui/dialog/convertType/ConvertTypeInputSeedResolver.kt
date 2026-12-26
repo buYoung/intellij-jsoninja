@@ -1,7 +1,7 @@
 package com.livteam.jsoninja.ui.dialog.convertType
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import com.livteam.jsoninja.model.SupportedLanguage
+import com.livteam.jsoninja.services.JsonObjectMapperService
 import java.util.Locale
 
 data class ConvertTypeSeedResolution(
@@ -12,37 +12,20 @@ data class ConvertTypeSeedResolution(
 )
 
 class ConvertTypeInputSeedResolver(
-    private val objectMapper: ObjectMapper,
+    private val objectMapperService: JsonObjectMapperService,
 ) {
     fun resolve(
         seedText: String,
         sourceFileExtension: String? = null,
+        forcedTabIndex: Int? = null,
     ): ConvertTypeSeedResolution {
         val detectedLanguage = detectLanguageByExtension(sourceFileExtension)
-        if (seedText.isBlank()) {
-            return ConvertTypeSeedResolution(
-                selectedTabIndex = 0,
-                jsonInputText = "",
-                typeInputText = "",
-                detectedSourceLanguage = detectedLanguage,
-            )
-        }
-
-        val isJsonSeed = runCatching { objectMapper.readTree(seedText) }.isSuccess
-        return if (isJsonSeed) {
-            ConvertTypeSeedResolution(
-                selectedTabIndex = 0,
-                jsonInputText = seedText,
-                typeInputText = "",
-                detectedSourceLanguage = null,
-            )
-        } else {
-            ConvertTypeSeedResolution(
-                selectedTabIndex = 1,
-                jsonInputText = "",
-                typeInputText = seedText,
-                detectedSourceLanguage = detectedLanguage,
-            )
+        return when {
+            forcedTabIndex == 0 -> ConvertTypeSeedResolution(0, seedText, "")
+            forcedTabIndex == 1 -> ConvertTypeSeedResolution(1, "", seedText, detectedLanguage)
+            seedText.isBlank() -> ConvertTypeSeedResolution(0, "", "", detectedLanguage)
+            objectMapperService.isValidJsonTokenStream(seedText) -> ConvertTypeSeedResolution(0, seedText, "")
+            else -> ConvertTypeSeedResolution(1, "", seedText, detectedLanguage)
         }
     }
 

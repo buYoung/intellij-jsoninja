@@ -3,7 +3,6 @@ package com.livteam.jsoninja.actions
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
-import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.DumbAwareAction
 import com.livteam.jsoninja.LocalizationBundle
 import com.livteam.jsoninja.settings.JsoninjaSettingsConfigurable
@@ -18,7 +17,7 @@ class OpenSettingsAction : DumbAwareAction(
 ) {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
-        ShowSettingsUtil.getInstance().showSettingsDialog(project, JsoninjaSettingsConfigurable::class.java)
+        JsoninjaSettingsConfigurable.show(project)
     }
 
     override fun update(e: AnActionEvent) {

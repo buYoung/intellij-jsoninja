@@ -17,13 +17,15 @@ internal object JsonToTypeLiteralSupport {
                 '\r' -> append("\\r")
                 '\t' -> append("\\t")
                 '\b' -> append("\\b")
-                '\u000C' -> append("\\f")
-                else -> when {
-                    policy.escapeLiteralCharacter(character) != null ->
-                        append(policy.escapeLiteralCharacter(character))
-                    Character.isISOControl(character) || character in "\u2028\u2029" ->
-                        append("\\u").append(character.code.toString(16).padStart(4, '0'))
-                    else -> append(character)
+                else -> {
+                    val escaped = policy.escapeLiteralCharacter(character)
+                    when {
+                        escaped != null -> append(escaped)
+                        character == '\u000C' -> append("\\f")
+                        Character.isISOControl(character) || character in "\u2028\u2029" ->
+                            append("\\u").append(character.code.toString(16).padStart(4, '0'))
+                        else -> append(character)
+                    }
                 }
             }
         }

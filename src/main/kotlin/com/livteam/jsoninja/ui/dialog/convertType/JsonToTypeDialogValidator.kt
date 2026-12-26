@@ -63,8 +63,11 @@ class JsonToTypeDialogValidator(
     }
 
     fun getJsonErrorMessage(jsonText: String): String? = try {
-        objectMapper.readTree(jsonText)
-        null
+        if (objectMapper.readTree(jsonText).isMissingNode) {
+            LocalizationBundle.message("validation.json.to.type.empty.input")
+        } else {
+            null
+        }
     } catch (cancellationException: CancellationException) {
         throw cancellationException
     } catch (exception: Exception) {

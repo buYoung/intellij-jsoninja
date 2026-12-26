@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.livteam.jsoninja.model.JsonDiffAlignmentOptions
 import com.livteam.jsoninja.model.JsonDiffAlignmentResult
@@ -38,21 +39,33 @@ class JsonDiffAlignmentService(private val project: Project) {
     suspend fun align(
         leftText: String,
         rightText: String,
-        options: JsonDiffAlignmentOptions
+        options: JsonDiffAlignmentOptions,
+        onArrayReordered: ((String) -> Unit)? = null
     ): JsonDiffAlignmentResult {
         val coroutineContext = currentCoroutineContext()
         return try {
+            coroutineContext.ensureActive()
+            if (hasDuplicateKeys(leftText) || hasDuplicateKeys(rightText)) {
+                return createUnavailableResult(leftText, rightText)
+            }
             if (options.sortMode == JsonDiffSortMode.KEY_ASCENDING && !options.shouldIgnoreArrayOrder) {
                 sortIndependently(leftText, rightText, coroutineContext)
             } else {
-                alignPair(leftText, rightText, options, coroutineContext)
+                alignPair(leftText, rightText, options, coroutineContext, onArrayReordered)
             }
         } catch (cancellationException: CancellationException) {
+            throw cancellationException
+        } catch (cancellationException: ProcessCanceledException) {
             throw cancellationException
         } catch (exception: Exception) {
             LOG.warn("JSON diff alignment failed (${exception.javaClass.simpleName})")
             createUnavailableResult(leftText, rightText)
         }
+    }
+
+    internal fun hasDuplicateKeys(text: String): Boolean {
+        val input = if (formatterService.containsEscapeCharacters(text)) formatterService.fullyUnescapeJson(text) else text
+        return objectMapperService.hasDuplicateKeys(input)
     }
 
     /**
@@ -91,7 +104,8 @@ class JsonDiffAlignmentService(private val project: Project) {
         leftText: String,
         rightText: String,
         options: JsonDiffAlignmentOptions,
-        coroutineContext: CoroutineContext
+        coroutineContext: CoroutineContext,
+        onArrayReordered: ((String) -> Unit)?
     ): JsonDiffAlignmentResult {
         val placeholderTokens = PlaceholderTokenTable()
         val leftNode = parseInput(leftText, placeholderTokens) ?: return createUnavailableResult(leftText, rightText)
@@ -111,6 +125,15 @@ class JsonDiffAlignmentService(private val project: Project) {
             keepOriginalWhenEquivalent(leftText, formattedLeftText)
         } else {
             leftText
+        }
+        // ObjectNode equality ignores key order, so only a real array move needs a separate baseline.
+        if (onArrayReordered != null && options.shouldIgnoreArrayOrder && alignedRightNode != rightNode) {
+            val orderedRight = if (usesKeySorting) rightNode else {
+                alignNode(leftNode, rightNode, options.copy(shouldIgnoreArrayOrder = false), coroutineContext)
+            }
+            val orderedText = writeFormatted(orderedRight, usesKeySorting, placeholderTokens)
+                ?: return createUnavailableResult(leftText, rightText)
+            onArrayReordered(keepOriginalWhenEquivalent(rightText, orderedText))
         }
         return createResult(
             originalLeftText = leftText,

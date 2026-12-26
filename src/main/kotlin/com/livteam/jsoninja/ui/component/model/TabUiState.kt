@@ -10,4 +10,8 @@ data class TabUiState(
     val editor: JsonEditorView,
     val queryPresenter: JsonQueryPresenter,
     val disposable: Disposable
-)
+) {
+    internal var hasAutomaticTitle = false
+    internal var fileExtension: String? = null
+    internal var initialFileText: CharSequence? = null
+}

@@ -73,10 +73,12 @@ internal class RandomJsonPrimitiveGenerator(
         RandomJsonValueKind.SKU -> randomCharacters(3, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") + "-" + randomCharacters(8, "0123456789")
         RandomJsonValueKind.COLOR_NAME -> faker.color().name()
         RandomJsonValueKind.HEX_COLOR -> "#${randomCharacters(6, HEX_DIGITS)}"
-        RandomJsonValueKind.FILE_NAME -> faker.file().fileName(null, null, null, "/").substringAfterLast('/')
+        RandomJsonValueKind.FILE_NAME -> fileName()
         RandomJsonValueKind.FILE_EXTENSION -> faker.file().extension()
         RandomJsonValueKind.MIME_TYPE -> faker.file().mimeType()
-        RandomJsonValueKind.FILE_PATH -> "/data/${resourceName()}/${faker.file().fileName(null, null, null, "/").substringAfterLast('/')}"
+        RandomJsonValueKind.FILE_PATH -> "/data/${resourceName()}/${fileName()}"
+        RandomJsonValueKind.RELATIVE_PATH -> "${resourceName()}/${fileName()}"
+        RandomJsonValueKind.DIRECTORY_PATH -> "/data/${resourceName()}"
         RandomJsonValueKind.IPV4 -> faker.internet().ipV4Address()
         RandomJsonValueKind.IPV6 -> faker.internet().ipV6Address()
         RandomJsonValueKind.MAC_ADDRESS -> faker.internet().macAddress()
@@ -102,6 +104,8 @@ internal class RandomJsonPrimitiveGenerator(
 
     private fun randomCharacters(length: Int, alphabet: String): String =
         CharArray(length) { alphabet[random.nextInt(alphabet.length)] }.concatToString()
+
+    private fun fileName(): String = faker.file().fileName(null, null, null, "/").substringAfterLast('/')
 
     private fun resourceName(): String = faker.internet().slug().lowercase(Locale.ENGLISH)
         .replace(RESOURCE_SEPARATOR, "-").trim('-').take(24).ifEmpty { "resource" } + "-${random.nextInt(100, 1_000)}"

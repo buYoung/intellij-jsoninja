@@ -1,5 +1,6 @@
 package com.livteam.jsoninja.ui.dialog.convertType
 
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.util.Disposer
 import com.intellij.ui.components.JBCheckBox
@@ -130,6 +131,9 @@ class TypeToJsonDialogView(
         )
     }
 
+    val inputDocument: Document
+        get() = inputPanel.inputDocument
+
     fun setInputText(text: String) {
         inputPanel.setText(text)
     }
@@ -152,10 +156,6 @@ class TypeToJsonDialogView(
         workspace.showLoadingPreview()
     }
 
-    fun stopLoadingIndicator() {
-        workspace.stopLoadingIndicator()
-    }
-
     fun showErrorPreview(message: String) {
         workspace.showErrorPreview(message)
     }
@@ -171,8 +171,6 @@ class TypeToJsonDialogView(
     fun showSuccessPreview(text: String, fileExtension: String, warnings: List<String>) {
         workspace.showSuccessPreview(text, fileExtension, warnings)
     }
-
-    fun clearPreviewWarnings() = workspace.clearPreviewWarnings()
 
     fun getValidationComponent(): JComponent = outputCountSpinner
 

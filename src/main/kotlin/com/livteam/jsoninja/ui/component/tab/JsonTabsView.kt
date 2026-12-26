@@ -186,6 +186,15 @@ class JsonTabsView(
         return headerBounds.height > 0 && point.y <= headerBounds.y + headerBounds.height
     }
 
+    internal fun confirmDiscardFileCopies(): Boolean = Messages.showDialog(
+        project,
+        LocalizationBundle.message("tab.close.modified.message"),
+        LocalizationBundle.message("tab.action.close"),
+        arrayOf(LocalizationBundle.message("tab.close.discard"), Messages.getCancelButton()),
+        1,
+        Messages.getWarningIcon(),
+    ) == 0
+
     fun removeTab(index: Int) {
         if (index in 0 until tabs.tabCount) {
             tabs.removeTab(tabs.getTabAt(index))

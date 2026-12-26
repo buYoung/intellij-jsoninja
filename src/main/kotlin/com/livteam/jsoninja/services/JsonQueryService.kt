@@ -1,6 +1,7 @@
 package com.livteam.jsoninja.services
 
 import com.fasterxml.jackson.core.JsonProcessingException
+import com.fasterxml.jackson.core.util.JsonGeneratorDelegate
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.intellij.openapi.Disposable
@@ -13,18 +14,29 @@ import com.jayway.jsonpath.Configuration
 import com.jayway.jsonpath.DocumentContext
 import com.jayway.jsonpath.InvalidJsonException
 import com.jayway.jsonpath.JsonPath
+import com.jayway.jsonpath.PathNotFoundException
 import com.jayway.jsonpath.spi.json.JacksonJsonProvider
 import com.jayway.jsonpath.spi.mapper.JacksonMappingProvider
 import com.livteam.jsoninja.model.JsonQueryType
 import com.livteam.jsoninja.settings.JsoninjaSettingsState
 import io.burt.jmespath.Expression
 import io.burt.jmespath.jackson.JacksonRuntime
+import java.io.ByteArrayOutputStream
 import java.lang.ref.SoftReference
 import net.thisptr.jackson.jq.BuiltinFunctionLoader
 import net.thisptr.jackson.jq.JsonQuery
 import net.thisptr.jackson.jq.Scope
 import net.thisptr.jackson.jq.Versions
 import kotlinx.coroutines.CancellationException
+
+internal sealed interface QueryOutcome {
+    data class Success(val resultJson: String) : QueryOutcome
+    data object InvalidSyntax : QueryOutcome
+    data object InvalidJson : QueryOutcome
+    data object NoMatches : QueryOutcome
+    data object EvaluationFailed : QueryOutcome
+    data object OutputLimitExceeded : QueryOutcome
+}
 
 /**
  * 다양한 쿼리 언어(Jayway JsonPath, JMESPath, jq)를 사용하여 JSON 데이터를 쿼리하는 서비스입니다.
@@ -72,110 +84,167 @@ class JsonQueryService(private val project: Project) : Disposable {
     private val documentCacheLock = Any()
     private val documentCache = ArrayDeque<CachedDocumentEntry>(MAX_DOCUMENT_CACHE_SIZE)
 
-    /**
-     * 설정된 쿼리 언어를 사용하여 주어진 JSON 문자열에 쿼리를 적용합니다.
-     * 표현식 검증/컴파일과 JSON 파싱을 캐시하여 단일 패스로 실행합니다.
-     *
-     * @param jsonString JSON 문자열
-     * @param expression 쿼리 표현식
-     * @return 쿼리 결과를 JSON 문자열로 반환, 오류 발생 시 null 반환
-     */
+    private fun configuredType() = JsonQueryType.fromString(JsoninjaSettingsState.getInstance(project).jsonQueryType)
+
     fun query(jsonString: String, expression: String): String? {
-        if (jsonString.isBlank() || expression.isBlank()) {
-            return null
-        }
+        return (evaluate(jsonString, expression, configuredType()) as? QueryOutcome.Success)?.resultJson
+    }
 
-        val settings = JsoninjaSettingsState.getInstance(project)
-        val type = JsonQueryType.fromString(settings.jsonQueryType)
+    internal fun evaluate(
+        jsonString: String,
+        expression: String,
+        type: JsonQueryType,
+        checkCanceled: () -> Unit = {},
+    ): QueryOutcome {
+        checkCanceled()
+        if (jsonString.isBlank()) return QueryOutcome.InvalidJson
+        if (!isValidExpression(expression, type)) return QueryOutcome.InvalidSyntax
 
         return try {
-            when (type) {
-                JsonQueryType.JAYWAY_JSONPATH -> queryJsonPath(jsonString, expression)
-                JsonQueryType.JMESPATH -> queryJmesPath(jsonString, expression)
-                JsonQueryType.JACKSON_JQ -> queryJq(jsonString, expression)
+            checkCanceled()
+            val input = TemplatePlaceholderSupport.extractAndReplaceValuePlaceholders(jsonString)
+            if (!input.isSuccessful) return QueryOutcome.InvalidJson
+            val outcome = evaluateInput(input, expression, type, checkCanceled)
+            if (input.mappings.isEmpty() || outcome !is QueryOutcome.Success) return outcome
+
+            // Slices and encodings can erase the sentinel prefix. Restored output must not depend
+            // on the tokens' alphabet or length, so verify it with longer, private-use tokens.
+            checkCanceled()
+            val verification = TemplatePlaceholderSupport.extractAndReplaceValuePlaceholders(jsonString) { part ->
+                buildString {
+                    append('\uE000')
+                    for (char in part) append('\uE001' + char.code)
+                }
             }
-        } catch (cancellationException: CancellationException) {
-            throw cancellationException
-        } catch (processCanceledException: ProcessCanceledException) {
-            throw processCanceledException
+            val verified = evaluateInput(verification, expression, type, checkCanceled)
+            if (verified == outcome) outcome else QueryOutcome.EvaluationFailed
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ProcessCanceledException) {
+            throw e
+        } catch (_: PathNotFoundException) {
+            QueryOutcome.NoMatches
+        } catch (_: QueryOutputLimitException) {
+            QueryOutcome.OutputLimitExceeded
         } catch (e: Exception) {
-            LOG.warn("쿼리 실행 중 오류 발생 ($type): $expression", e)
-            null
+            LOG.debug("Query evaluation failed ($type, ${e.javaClass.simpleName})")
+            QueryOutcome.EvaluationFailed
         }
     }
 
-    private fun queryJsonPath(jsonString: String, expression: String): String? {
-        // Compile/validate expression first so invalid queries fail fast without parsing large JSON documents.
-        val compiledPath = getOrCompileJsonPath(expression)
-        val context = getOrParseJsonPathContext(jsonString) ?: return null
-        val result = context.read<Any?>(compiledPath)
-        return standardObjectMapper.writeValueAsString(result)
+    private fun evaluateInput(
+        input: ReplacementResult,
+        expression: String,
+        type: JsonQueryType,
+        checkCanceled: () -> Unit,
+    ): QueryOutcome {
+        val source = input.replacedText
+        val result = when (type) {
+            JsonQueryType.JAYWAY_JSONPATH -> {
+                val context = getOrParseJsonPathContext(source) ?: return QueryOutcome.InvalidJson
+                checkCanceled()
+                val value = context.read<Any?>(getOrCompileJsonPath(expression))
+                standardObjectMapper.writeValueAsString(value)
+            }
+            JsonQueryType.JMESPATH -> {
+                val node = getOrParseJsonNode(source) ?: return QueryOutcome.InvalidJson
+                checkCanceled()
+                val value = getOrCompileJmesPath(expression).search(node) ?: return QueryOutcome.NoMatches
+                standardObjectMapper.writeValueAsString(value)
+            }
+            JsonQueryType.JACKSON_JQ -> {
+                val node = getOrParseJsonNode(source) ?: return QueryOutcome.InvalidJson
+                checkCanceled()
+                queryJq(node, expression, input.mappings, checkCanceled) ?: return QueryOutcome.NoMatches
+            }
+        }
+        checkCanceled()
+        val restored = if (type == JsonQueryType.JACKSON_JQ) result else {
+            TemplatePlaceholderSupport.restorePlaceholders(result, input.mappings)
+        }
+        if (input.mappings.isNotEmpty() && restored.contains(input.sentinelPrefix, ignoreCase = true)) {
+            // A string operation changed a placeholder; never display an internal token as user data.
+            return QueryOutcome.EvaluationFailed
+        }
+        return QueryOutcome.Success(restored)
     }
 
-    private fun queryJmesPath(jsonString: String, expression: String): String? {
-        val jmesPathExpression = getOrCompileJmesPath(expression)
-        val jsonNode = getOrParseJsonNode(jsonString) ?: return null
-        val result = jmesPathExpression.search(jsonNode) ?: return null
-        return standardObjectMapper.writeValueAsString(result)
-    }
-
-    private fun queryJq(jsonString: String, expression: String): String? {
+    private fun queryJq(
+        inputNode: JsonNode,
+        expression: String,
+        mappings: List<PlaceholderMapping>,
+        checkCanceled: () -> Unit,
+    ): String? {
         val compiledQuery = getOrCompileJq(expression)
-        val inputNode = getOrParseJsonNode(jsonString) ?: return null
-        val results = mutableListOf<JsonNode>()
+        val output = JqOutput(checkCanceled)
+        var count = 0
+        standardObjectMapper.createGenerator(output).use { generator ->
+            // Restore before accounting for bytes: jq can emit the same large placeholder many times.
+            val writer = if (mappings.isEmpty()) generator else object : JsonGeneratorDelegate(generator) {
+                private val placeholders = mappings.associate { it.sentinelToken to it.originalPlaceholder }
 
-        compiledQuery.apply(jqScope, inputNode) { result ->
-            results.add(result)
+                override fun writeString(text: String) {
+                    val placeholder = placeholders[text]
+                    if (placeholder != null) writeRawValue(placeholder) else super.writeString(text)
+                }
+            }
+            val provider = standardObjectMapper.serializerProviderInstance
+            writer.writeStartArray()
+            compiledQuery.apply(Scope.newChildScope(jqScope), inputNode) { result ->
+                checkCanceled()
+                if (++count > MAX_JQ_RESULTS) throw QueryOutputLimitException()
+                result.serialize(writer, provider)
+            }
+            writer.writeEndArray()
+        }
+        return output.result(count)
+    }
+
+    private class QueryOutputLimitException : RuntimeException()
+
+    private class JqOutput(private val checkCanceled: () -> Unit) : ByteArrayOutputStream() {
+        private fun checkSize(length: Int) {
+            checkCanceled()
+            // The framing brackets are removed for a single result.
+            if (length > MAX_JQ_BYTES + 2 - count) throw QueryOutputLimitException()
         }
 
-        if (results.isEmpty()) {
-            LOG.warn("jq 쿼리 결과가 없습니다: $expression")
-            return null
+        override fun write(b: Int) {
+            checkSize(1)
+            super.write(b)
         }
 
-        return if (results.size == 1) {
-            standardObjectMapper.writeValueAsString(results.single())
-        } else {
-            val arrayNode = standardObjectMapper.createArrayNode()
-            results.forEach { arrayNode.add(it) }
-            standardObjectMapper.writeValueAsString(arrayNode)
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            checkSize(len)
+            super.write(b, off, len)
+        }
+
+        fun result(resultCount: Int): String? {
+            if (resultCount == 0) return null
+            val inset = if (resultCount == 1) 1 else 0
+            val length = count - 2 * inset
+            if (length > MAX_JQ_BYTES) throw QueryOutputLimitException()
+            return String(buf, inset, length, Charsets.UTF_8)
         }
     }
 
-    /**
-     * 설정된 쿼리 언어에 대해 표현식이 유효한지 검증합니다.
-     * 컴파일된 표현식은 캐시에 저장되어 직후 query() 호출에서 재사용됩니다.
-     *
-     * @param expression 검증할 표현식
-     * @return 유효성 여부
-     */
-    fun isValidExpression(expression: String): Boolean {
+    fun isValidExpression(expression: String): Boolean = isValidExpression(expression, configuredType())
+
+    private fun isValidExpression(expression: String, type: JsonQueryType): Boolean {
         if (expression.isBlank()) return false
-
-        val settings = JsoninjaSettingsState.getInstance(project)
-        val type = JsonQueryType.fromString(settings.jsonQueryType)
-
         return try {
             when (type) {
-                JsonQueryType.JAYWAY_JSONPATH -> {
-                    getOrCompileJsonPath(expression)
-                    true
-                }
-                JsonQueryType.JMESPATH -> {
-                    getOrCompileJmesPath(expression)
-                    true
-                }
-                JsonQueryType.JACKSON_JQ -> {
-                    getOrCompileJq(expression)
-                    true
-                }
+                JsonQueryType.JAYWAY_JSONPATH -> getOrCompileJsonPath(expression)
+                JsonQueryType.JMESPATH -> getOrCompileJmesPath(expression)
+                JsonQueryType.JACKSON_JQ -> getOrCompileJq(expression)
             }
-        } catch (cancellationException: CancellationException) {
-            throw cancellationException
-        } catch (processCanceledException: ProcessCanceledException) {
-            throw processCanceledException
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ProcessCanceledException) {
+            throw e
         } catch (e: Exception) {
-            LOG.debug("유효하지 않은 표현식 ($type): $expression", e)
+            LOG.debug("Invalid query expression ($type, ${e.javaClass.simpleName})")
             false
         }
     }
@@ -202,6 +271,7 @@ class JsonQueryService(private val project: Project) : Disposable {
     }
 
     private fun getOrParseJsonNode(jsonString: String): JsonNode? {
+        if (jsonString.length > MAX_CACHED_DOCUMENT_CHARS) return parseSingleValidJsonNode(jsonString)
         val entry = findOrCreateDocumentEntry(jsonString)
         entry.jsonNodeRef?.get()?.let { return it }
 
@@ -211,6 +281,7 @@ class JsonQueryService(private val project: Project) : Disposable {
     }
 
     private fun getOrParseJsonPathContext(jsonString: String): DocumentContext? {
+        if (jsonString.length > MAX_CACHED_DOCUMENT_CHARS) return parseJsonPathContextFast(jsonString)
         val entry = findOrCreateDocumentEntry(jsonString)
         entry.jsonPathContextRef?.get()?.let { return it }
 
@@ -333,5 +404,8 @@ class JsonQueryService(private val project: Project) : Disposable {
     companion object {
         private const val MAX_EXPRESSION_CACHE_SIZE = 64
         private const val MAX_DOCUMENT_CACHE_SIZE = 4
+        private const val MAX_CACHED_DOCUMENT_CHARS = 1024 * 1024
+        private const val MAX_JQ_RESULTS = 100_000
+        private const val MAX_JQ_BYTES = 16 * 1024 * 1024
     }
 }

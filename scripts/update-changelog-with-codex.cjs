@@ -2,67 +2,38 @@
 
 const { execFileSync, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const rootDirectory = path.resolve(__dirname, "..");
-const baseTagArgument = process.argv[2] || "";
-const releaseVersion = process.argv[3] || "unknown";
+const changelogPath = path.join(rootDirectory, "CHANGELOG.md");
+const propertiesPath = path.join(rootDirectory, "gradle.properties");
+const versionPattern = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
-function runGit(argumentsList) {
+function runGit(argumentsList, cwd = rootDirectory) {
   return execFileSync("git", argumentsList, {
-    cwd: rootDirectory,
+    cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
-}
-
-function resolveBaseTag() {
-  if (baseTagArgument) {
-    return baseTagArgument;
-  }
-
-  try {
-    return runGit(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"]);
-  } catch {
-    return "";
-  }
+  }).trimEnd();
 }
 
 function getCommitSummary(baseTag) {
-  try {
-    return runGit([
-      "log",
-      "--no-merges",
-      "--name-status",
-      "--pretty=format:commit %h %s",
-      `${baseTag}..HEAD`,
-      "--",
-      ".",
-      ":!CHANGELOG.md",
-    ]);
-  } catch {
-    return "";
-  }
+  const ref = `refs/tags/${baseTag}`;
+  runGit(["merge-base", "--is-ancestor", ref, "HEAD"]);
+  return runGit([
+    "log",
+    "--no-merges",
+    "--name-status",
+    "--pretty=format:commit %h %s",
+    `${ref}..HEAD`,
+    "--",
+    ".",
+    ":!CHANGELOG.md",
+  ]);
 }
 
-function updateVersionFiles() {
-  const gradlePropertiesPath = path.join(rootDirectory, "gradle.properties");
-  const gradleProperties = fs.readFileSync(gradlePropertiesPath, "utf8");
-  const nextGradleProperties = gradleProperties.replace(
-    /^pluginVersion=.*$/m,
-    `pluginVersion=${releaseVersion}`,
-  );
-
-  if (nextGradleProperties === gradleProperties) {
-    throw new Error("pluginVersion was not found in gradle.properties.");
-  }
-
-  fs.writeFileSync(gradlePropertiesPath, nextGradleProperties);
-}
-
-function getChangelogReference() {
-  const changelogPath = path.join(rootDirectory, "CHANGELOG.md");
-  const changelog = fs.readFileSync(changelogPath, "utf8");
+function getChangelogReference(changelog) {
   const sectionMatches = [...changelog.matchAll(/^## \[[^\]]+\].*$/gm)];
 
   if (sectionMatches.length === 0) {
@@ -73,11 +44,7 @@ function getChangelogReference() {
   return changelog.slice(0, referenceEndIndex).trim();
 }
 
-function getChangelogText() {
-  return fs.readFileSync(path.join(rootDirectory, "CHANGELOG.md"), "utf8");
-}
-
-function buildPrompt(baseTag, commitSummary, changelogReference) {
+function buildPrompt(baseTag, releaseVersion, commitSummary, changelogReference) {
   return [
     "Update only CHANGELOG.md for JSONinja.",
     "",
@@ -120,22 +87,40 @@ function buildPrompt(baseTag, commitSummary, changelogReference) {
   ].join("\n");
 }
 
-function restoreChangelogIfOnlyNoUserFacingNote(previousChangelog) {
-  const changelogPath = path.join(rootDirectory, "CHANGELOG.md");
-  const nextChangelog = fs.readFileSync(changelogPath, "utf8");
-  const addedNoUserFacingNote =
-    !/no user[- ]facing changes|no user[- ]visible changes|behaves? as before/i.test(previousChangelog) &&
-    /no user[- ]facing changes|no user[- ]visible changes|behaves? as before/i.test(nextChangelog);
-
-  if (addedNoUserFacingNote) {
-    fs.writeFileSync(changelogPath, previousChangelog);
-    console.log("Skipped CHANGELOG.md update because no user-facing changes were found.");
+function unreleasedSection(changelog) {
+  const headers = [...changelog.matchAll(/^## .+$/gm)];
+  if (headers[0]?.[0].trimEnd() !== "## [Unreleased]") {
+    throw new Error("Missing Unreleased section in CHANGELOG.md.");
   }
+  const start = headers[0].index + headers[0][0].length;
+  const end = headers[1]?.index ?? changelog.length;
+  return { prefix: changelog.slice(0, start), body: changelog.slice(start, end), suffix: changelog.slice(end) };
 }
 
-function getCodexExecHelp() {
+function validateChangelog(previous, next) {
+  const before = unreleasedSection(previous);
+  const after = unreleasedSection(next);
+  if (before.prefix !== after.prefix || before.suffix !== after.suffix || (before.body.trim() && !after.body.trim())) {
+    throw new Error("Codex must only update the Unreleased section.");
+  }
+
+  const placeholder = /^(?:[-*] )?(?:\*\*[^*]+\*\*:? )?(?:no user[- ](?:facing|visible) changes(?: in this release)?|behaves? as before)\.?$/i;
+  const entries = (body) => body.split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("### "));
+  const oldEntries = entries(before.body);
+  const newEntries = entries(after.body);
+  const withoutNotes = (lines) => lines.filter((line) => !placeholder.test(line)).join("\n");
+  const newContent = withoutNotes(newEntries);
+  if (!newContent || (newEntries.length > oldEntries.length && withoutNotes(oldEntries) === newContent)) {
+    return previous;
+  }
+  return next;
+}
+
+function getCodexExecHelp(cwd) {
   const result = spawnSync("codex", ["exec", "--help"], {
-    cwd: rootDirectory,
+    cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -144,12 +129,15 @@ function getCodexExecHelp() {
     throw result.error;
   }
 
+  if (result.status !== 0) {
+    throw new Error("Failed to read codex exec options.");
+  }
   return `${result.stdout || ""}\n${result.stderr || ""}`;
 }
 
-function buildCodexArguments() {
-  const helpText = getCodexExecHelp();
-  const argumentsList = ["exec", "-C", rootDirectory];
+function buildCodexArguments(cwd) {
+  const helpText = getCodexExecHelp(cwd);
+  const argumentsList = ["exec", "-C", cwd];
 
   if (helpText.includes("--sandbox")) {
     argumentsList.push("--sandbox", "workspace-write");
@@ -157,7 +145,7 @@ function buildCodexArguments() {
 
   if (helpText.includes("--ask-for-approval")) {
     argumentsList.push("--ask-for-approval", "never");
-  } else if (helpText.includes("--full-auto")) {
+  } else if (!helpText.includes("--sandbox") && helpText.includes("--full-auto")) {
     argumentsList.push("--full-auto");
   }
 
@@ -165,64 +153,97 @@ function buildCodexArguments() {
   return argumentsList;
 }
 
-function runCodex(prompt) {
-  const result = spawnSync("codex", buildCodexArguments(), {
-    cwd: rootDirectory,
-    input: prompt,
-    stdio: ["pipe", "inherit", "inherit"],
-    encoding: "utf8",
-  });
-
-  if (result.error) {
-    throw result.error;
-  }
-
-  if (result.status !== 0) {
-    process.exit(result.status || 1);
+function generateChangelog(previous, prompt) {
+  // Give Codex an isolated Git workspace, never the release checkout or its index.
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "jsoninja-changelog-"));
+  try {
+    runGit(["init", "--quiet"], cwd);
+    const draft = path.join(cwd, "CHANGELOG.md");
+    fs.writeFileSync(draft, previous);
+    const status = () => runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"], cwd);
+    const initialStatus = status();
+    execFileSync("codex", buildCodexArguments(cwd), {
+      cwd,
+      input: prompt,
+      stdio: ["pipe", "inherit", "inherit"],
+    });
+    if (status() !== initialStatus || !fs.lstatSync(draft).isFile()) {
+      throw new Error("Codex changed unexpected files or staged changes.");
+    }
+    return validateChangelog(previous, fs.readFileSync(draft, "utf8"));
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
   }
 }
 
-function assertExpectedFilesOnly() {
-  const changedFiles = runGit(["diff", "--name-only"])
-    .split("\n")
-    .map((filePath) => filePath.trim())
-    .filter(Boolean);
-
-  const unexpectedFiles = changedFiles.filter(
-    (filePath) =>
-      filePath !== "CHANGELOG.md" &&
-      filePath !== "gradle.properties",
-  );
-
-  if (unexpectedFiles.length === 0) {
-    return;
+function assertReleaseCheckout() {
+  const unexpected = runGit([
+    "status", "--porcelain=v1", "--no-renames", "--untracked-files=all",
+    "--", ".", ":!CHANGELOG.md", ":!gradle.properties",
+  ]);
+  if (unexpected) {
+    throw new Error(`Unexpected changes in the release checkout:\n${unexpected}`);
   }
+}
 
-  console.error("Codex changed unexpected files:");
-  for (const filePath of unexpectedFiles) {
-    console.error(filePath);
+function applyUpdates(updates) {
+  const changes = updates.filter(({ before, after }) => before !== after);
+  if (!changes.length) return;
+
+  // Prepare both files on the checkout's filesystem before replacing either one.
+  const temp = fs.mkdtempSync(path.join(rootDirectory, ".jsoninja-release-"));
+  const modified = [];
+  try {
+    for (const { file, after } of changes) {
+      fs.writeFileSync(path.join(temp, path.basename(file)), after, { mode: fs.statSync(file).mode });
+    }
+    for (const update of changes) {
+      const { file, before } = update;
+      if (fs.readFileSync(file, "utf8") !== before) throw new Error(`${file} changed during generation.`);
+      fs.renameSync(path.join(temp, path.basename(file)), file);
+      modified.push(update);
+    }
+  } catch (error) {
+    for (const { file, before } of modified) fs.writeFileSync(file, before);
+    throw error;
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
   }
-  console.error("Only CHANGELOG.md and gradle.properties may be changed during release.");
-  process.exit(1);
 }
 
-const baseTag = resolveBaseTag();
-if (!baseTag) {
-  console.error(
-    "No release tag was found. Pass a base tag, for example: node scripts/update-changelog-with-codex.cjs v1.11.3",
-  );
-  process.exit(1);
+function main() {
+  const args = process.argv.slice(2);
+  const release = args[0] === "--release";
+  const releaseVersion = release ? args[1] : undefined;
+  if (release ? args.length !== 2 || !versionPattern.test(releaseVersion) : args.length > 1) {
+    throw new Error("Usage: pnpm changelog [base-tag] or pnpm changelog --release <version>");
+  }
+  const baseTag = (!release && args[0]) || runGit(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"]);
+  if (!baseTag.startsWith("v") || !versionPattern.test(baseTag.slice(1))) {
+    throw new Error(`Invalid base release tag: ${baseTag}`);
+  }
+  const summary = getCommitSummary(baseTag);
+  const previous = fs.readFileSync(changelogPath, "utf8");
+  const { suffix } = unreleasedSection(previous);
+  if (!suffix.startsWith(`## [${baseTag.slice(1)}]`)) {
+    console.warn(`Check CHANGELOG.md: the latest recorded release does not match ${baseTag}.`);
+  }
+  const updates = [];
+  if (release) {
+    const before = fs.readFileSync(propertiesPath, "utf8");
+    const key = /^pluginVersion=.*$/gm;
+    if (before.match(key)?.length !== 1) throw new Error("Expected one pluginVersion in gradle.properties.");
+    const after = before.replace(key, `pluginVersion=${releaseVersion}`);
+    if (after !== before) updates.push({ file: propertiesPath, before, after });
+  }
+  if (summary) {
+    const prompt = buildPrompt(baseTag, releaseVersion || "Unreleased", summary, getChangelogReference(previous));
+    updates.unshift({ file: changelogPath, before: previous, after: generateChangelog(previous, prompt) });
+  } else {
+    console.log(`No commits found after ${baseTag}.`);
+  }
+  if (release) assertReleaseCheckout();
+  applyUpdates(updates);
 }
 
-const commitSummary = getCommitSummary(baseTag);
-updateVersionFiles();
-
-if (!commitSummary) {
-  console.log(`No commits found after ${baseTag}.`);
-  process.exit(0);
-}
-
-const previousChangelog = getChangelogText();
-runCodex(buildPrompt(baseTag, commitSummary, getChangelogReference()));
-restoreChangelogIfOnlyNoUserFacingNote(previousChangelog);
-assertExpectedFilesOnly();
+main();

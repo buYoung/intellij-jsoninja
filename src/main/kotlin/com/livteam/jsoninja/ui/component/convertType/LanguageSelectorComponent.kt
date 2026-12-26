@@ -8,6 +8,7 @@ import com.livteam.jsoninja.icons.JsoninjaIcons
 import com.livteam.jsoninja.model.SupportedLanguage
 import java.awt.BorderLayout
 import java.awt.Component
+import java.awt.event.ItemEvent
 import javax.swing.DefaultListCellRenderer
 import javax.swing.Icon
 import javax.swing.JList
@@ -50,9 +51,9 @@ class LanguageSelectorComponent(private val project: Project? = null) : JBPanel<
                 return component
             }
         }
-        languageComboBox.addActionListener {
-            getSelectedLanguage()?.let { selectedLanguage ->
-                onLanguageChanged?.invoke(selectedLanguage)
+        languageComboBox.addItemListener { event ->
+            if (event.stateChange == ItemEvent.SELECTED) {
+                onLanguageChanged?.invoke(event.item as SupportedLanguage)
             }
         }
         add(languageComboBox, BorderLayout.CENTER)

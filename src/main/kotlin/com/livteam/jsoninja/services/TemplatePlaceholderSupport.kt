@@ -157,7 +157,10 @@ object TemplatePlaceholderSupport {
         return if (hasPlaceholderLayoutChanged) normalizedBuilder.toString() else null
     }
 
-    fun extractAndReplaceValuePlaceholders(input: String): ReplacementResult {
+    fun extractAndReplaceValuePlaceholders(input: String): ReplacementResult =
+        extractAndReplaceValuePlaceholders(input) { it }
+
+    internal fun extractAndReplaceValuePlaceholders(input: String, encodeToken: (String) -> String): ReplacementResult {
         if (input.isEmpty() || !containsPlaceholderOpen(input)) {
             return ReplacementResult(
                 replacedText = input,
@@ -167,12 +170,12 @@ object TemplatePlaceholderSupport {
             )
         }
 
-        val sentinelPrefix = createSentinelPrefix()
+        val sentinelPrefix = encodeToken(createSentinelPrefix())
+        val tokensByPlaceholder = HashMap<String, String>()
         val placeholderMappings = mutableListOf<PlaceholderMapping>()
         val replacedBuilder = StringBuilder(input.length + 32)
 
         var currentIndex = 0
-        var placeholderCount = 0
         var previousSignificantCharacter: Char? = null
 
         while (currentIndex < input.length) {
@@ -212,7 +215,11 @@ object TemplatePlaceholderSupport {
 
             if (startsWithPlaceholderOpen(input, currentIndex)) {
                 val placeholderEndIndex = findPlaceholderEndIndex(input, currentIndex + PLACEHOLDER_OPEN.length)
-                if (placeholderEndIndex == -1) {
+                if (placeholderEndIndex == -1 ||
+                    (currentIndex + PLACEHOLDER_OPEN.length until placeholderEndIndex).all {
+                        Json5InputNormalizer.isWhitespace(input[it])
+                    }
+                ) {
                     return ReplacementResult(
                         replacedText = input,
                         mappings = emptyList(),
@@ -235,7 +242,10 @@ object TemplatePlaceholderSupport {
                     previousSignificantCharacter == ','
 
                 if (!isKeyPlaceholder && isValuePosition) {
-                    val sentinelToken = sentinelPrefix + placeholderCount + "__"
+                    // Keep each source span for editor offsets, but equal values must compare equal in queries.
+                    val sentinelToken = tokensByPlaceholder.getOrPut(placeholderText) {
+                        sentinelPrefix + encodeToken("${tokensByPlaceholder.size}__")
+                    }
                     placeholderMappings.add(
                         PlaceholderMapping(
                             originalPlaceholder = placeholderText,
@@ -248,7 +258,6 @@ object TemplatePlaceholderSupport {
                     replacedBuilder.append(sentinelToken)
                     replacedBuilder.append('"')
 
-                    placeholderCount++
                     previousSignificantCharacter = '"'
                 } else {
                     replacedBuilder.append(placeholderText)
@@ -260,7 +269,7 @@ object TemplatePlaceholderSupport {
             }
 
             replacedBuilder.append(currentCharacter)
-            if (!currentCharacter.isWhitespace()) {
+            if (!Json5InputNormalizer.isWhitespace(currentCharacter)) {
                 previousSignificantCharacter = currentCharacter
             }
             currentIndex++
@@ -383,7 +392,8 @@ object TemplatePlaceholderSupport {
             PLACEHOLDER_OPEN.length,
             placeholderText.length - PLACEHOLDER_CLOSE.length
         )
-        return PLACEHOLDER_OPEN + innerText.trim() + PLACEHOLDER_CLOSE
+        val trimmed = innerText.trim { Json5InputNormalizer.isWhitespace(it) }
+        return if (trimmed.isEmpty()) placeholderText else PLACEHOLDER_OPEN + trimmed + PLACEHOLDER_CLOSE
     }
 
     private fun startsWithPlaceholderOpen(input: CharSequence, index: Int): Boolean {
@@ -412,7 +422,7 @@ object TemplatePlaceholderSupport {
     private fun findLineCommentEndIndex(input: CharSequence, startIndex: Int): Int {
         var currentIndex = startIndex
         while (currentIndex < input.length) {
-            if (input[currentIndex] == '\n') {
+            if (Json5InputNormalizer.isLineTerminator(input[currentIndex])) {
                 return currentIndex
             }
             currentIndex++
@@ -460,7 +470,7 @@ object TemplatePlaceholderSupport {
         while (currentIndex < input.length) {
             val currentCharacter = input[currentIndex]
 
-            if (currentCharacter.isWhitespace()) {
+            if (Json5InputNormalizer.isWhitespace(currentCharacter)) {
                 currentIndex++
                 continue
             }

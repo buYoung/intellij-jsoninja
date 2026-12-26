@@ -1,14 +1,9 @@
 package com.livteam.jsoninja.ui.dialog.convertType
 
 import com.fasterxml.jackson.core.JsonProcessingException
-import com.intellij.openapi.application.EDT
-import com.intellij.openapi.application.ModalityState
-import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.components.service
-import com.intellij.openapi.editor.Document
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ValidationInfo
-import com.intellij.ui.EditorTextField
 import com.livteam.jsoninja.LocalizationBundle
 import com.livteam.jsoninja.model.SupportedLanguage
 import com.livteam.jsoninja.services.JsoninjaCoroutineScopeService
@@ -19,13 +14,11 @@ import com.livteam.jsoninja.settings.JsoninjaSettingsState
 import com.livteam.jsoninja.ui.dialog.convertType.model.JsonToTypeDialogConfig
 import com.livteam.jsoninja.utils.ConvertResultUtils
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 class JsonToTypeDialogPresenter(
     private val project: Project,
     initialInputText: String,
+    initialLanguageOverride: SupportedLanguage? = null,
     private val onLanguageChanged: (SupportedLanguage) -> Unit,
 ) {
     companion object {
@@ -37,20 +30,21 @@ class JsonToTypeDialogPresenter(
     private val validator = JsonToTypeDialogValidator(objectMapper)
     private val conversionService = project.getService(JsonToTypeConversionService::class.java)
     private val coroutineScope = project.service<JsoninjaCoroutineScopeService>().createChildScope()
-    private val previewExecutor = ConvertPreviewExecutor(coroutineScope)
     private val view = JsonToTypeDialogView(project)
-    private var currentConfig = settingsAdapter.load()
+    private val previewExecutor = ConvertPreviewExecutor(coroutineScope, view.component)
+    private var isDetectedLanguage = initialLanguageOverride != null
+    private var currentConfig = settingsAdapter.load().let { loaded ->
+        if (initialLanguageOverride != null) settingsAdapter.applyLanguageDefaults(loaded, initialLanguageOverride) else loaded
+    }
     private var previewState: ConvertPreviewState<JsonToTypeDialogConfig> = ConvertPreviewState.Invalid()
-    private var readyInputDocument: Document? = null
-    private var readyInputStamp: Long = -1L
     private var onPreviewStateChanged: (() -> Unit)? = null
     private var isApplyingState = false
 
     init {
-        bindView()
         applyConfig()
         view.setInputText(initialInputText)
-        scheduleInitialPreview()
+        bindView()
+        schedulePreview()
     }
 
     val component
@@ -59,7 +53,8 @@ class JsonToTypeDialogPresenter(
     fun getPreferredFocusedComponent() = view.getPreferredFocusedComponent()
 
     fun updateLanguage(language: SupportedLanguage) {
-        invalidatePreview()
+        if (currentConfig.language == language) return
+        isDetectedLanguage = false
         currentConfig = settingsAdapter.applyLanguageDefaults(currentConfig, language)
         applyConfig()
         settingsAdapter.save(currentConfig)
@@ -68,7 +63,7 @@ class JsonToTypeDialogPresenter(
 
     fun validate(): ValidationInfo? {
         return validator.validateFields(
-            jsonText = if (isInputBlank()) "" else NON_BLANK_SENTINEL,
+            jsonText = if (view.inputDocument.immutableCharSequence.isBlank()) "" else NON_BLANK_SENTINEL,
             rootTypeName = view.collectConfig().rootTypeName,
             inputValidationComponent = view.getInputValidationComponent(),
             rootTypeNameValidationComponent = view.getRootTypeNameValidationComponent(),
@@ -79,7 +74,7 @@ class JsonToTypeDialogPresenter(
 
     fun getCurrentPreviewText(): String {
         val ready = previewState as? ConvertPreviewState.Ready<*> ?: return ""
-        return if (isInputUnchanged(readyInputDocument, readyInputStamp, ready.input) &&
+        return if (ready.input.isCurrent(view.inputDocument) &&
             ready.config == view.collectConfig()
         ) {
             ready.text
@@ -102,8 +97,6 @@ class JsonToTypeDialogPresenter(
     }
 
     fun dispose() {
-        readyInputDocument = null
-        readyInputStamp = -1L
         updatePreviewState(ConvertPreviewState.Invalid())
         previewExecutor.dispose()
         coroutineScope.cancel()
@@ -115,14 +108,20 @@ class JsonToTypeDialogPresenter(
             if (isApplyingState) {
                 return@setOnStateChanged
             }
-            invalidatePreview()
-            val updatedConfig = view.collectConfig()
-            val previousLanguage = currentConfig.language
-            currentConfig = updatedConfig
-            settingsAdapter.save(currentConfig)
-            if (previousLanguage != updatedConfig.language) {
-                onLanguageChanged(updatedConfig.language)
+            val previous = currentConfig
+            val updated = view.collectConfig()
+            val languageChanged = previous.language != updated.language
+            if (languageChanged || previous.namingConvention != updated.namingConvention ||
+                previous.annotationStyle != updated.annotationStyle
+            ) {
+                isDetectedLanguage = false
             }
+            currentConfig = if (languageChanged) settingsAdapter.applyLanguageDefaults(previous, updated.language) else updated
+            if (currentConfig != updated) applyConfig()
+            if (previous != currentConfig) {
+                settingsAdapter.save(currentConfig, saveLanguage = !isDetectedLanguage)
+            }
+            if (languageChanged) onLanguageChanged(updated.language)
             schedulePreview()
         }
         view.setOnCopyRequested { copyPreview() }
@@ -130,26 +129,19 @@ class JsonToTypeDialogPresenter(
 
     private fun applyConfig() {
         isApplyingState = true
-        view.applyConfig(currentConfig)
-        isApplyingState = false
-    }
-
-    private fun scheduleInitialPreview() {
-        coroutineScope.launch {
-            withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {
-                if (project.isDisposed) {
-                    return@withContext
-                }
-                schedulePreview()
-            }
+        try {
+            view.applyConfig(currentConfig)
+        } finally {
+            isApplyingState = false
         }
     }
 
     private fun schedulePreview() {
-        invalidatePreview()
-        if (isInputBlank()) {
+        previewExecutor.cancel()
+        view.showEmptyPreview()
+        updatePreviewState(ConvertPreviewState.Pending)
+        if (view.inputDocument.textLength == 0) {
             updatePreviewState(ConvertPreviewState.Invalid())
-            view.showEmptyPreview()
             return
         }
         val validationInfo = validator.validateFields(
@@ -164,20 +156,18 @@ class JsonToTypeDialogPresenter(
             return
         }
 
-        val expectedDocument = getInputDocument()
-        val expectedStamp = expectedDocument?.modificationStamp ?: -1L
-        val inputText = view.getInputText()
+        val input = ConvertPreviewInput(view.inputDocument)
         val previewConfig = currentConfig
-        previewExecutor.submit(
+        previewExecutor.submitDocumentPreview(
             delayMs = 300,
-            onLoading = {
-                if (isInputUnchanged(expectedDocument, expectedStamp, inputText) &&
-                    previewConfig == view.collectConfig()
-                ) {
-                    view.showLoadingPreview()
-                }
+            input = input,
+            isCurrent = { input.isCurrent(view.inputDocument) && previewConfig == view.collectConfig() },
+            onBlank = {
+                view.showEmptyPreview()
+                updatePreviewState(ConvertPreviewState.Invalid())
             },
-            computePreview = { checkCancellation ->
+            onLoading = view::showLoadingPreview,
+            computePreview = { inputText, checkCancellation ->
                 checkCancellation()
                 try {
                     conversionService.convert(
@@ -202,58 +192,15 @@ class JsonToTypeDialogPresenter(
                 }
             },
             onSuccess = { previewText ->
-                if (isInputUnchanged(expectedDocument, expectedStamp, inputText) &&
-                    previewConfig == view.collectConfig()
-                ) {
-                    readyInputDocument = expectedDocument
-                    readyInputStamp = expectedStamp
-                    val retainedInput = if (expectedDocument != null) "" else inputText
-                    updatePreviewState(ConvertPreviewState.Ready(retainedInput, previewConfig, previewText))
-                    view.showSuccessPreview(previewText, previewConfig.language.fileExtension)
-                }
+                view.showSuccessPreview(previewText, previewConfig.language.fileExtension)
+                updatePreviewState(ConvertPreviewState.Ready(input, previewConfig, previewText))
             },
             onError = { error ->
-                if (isInputUnchanged(expectedDocument, expectedStamp, inputText) &&
-                    previewConfig == view.collectConfig()
-                ) {
-                    val message = error.message ?: error.javaClass.simpleName
-                    updatePreviewState(ConvertPreviewState.Invalid(message))
-                    view.showErrorPreview(message)
-                }
+                val message = error.message ?: error.javaClass.simpleName
+                view.showErrorPreview(message)
+                updatePreviewState(ConvertPreviewState.Invalid(message))
             },
         )
-    }
-
-    private fun getInputDocument(): Document? =
-        (view.getPreferredFocusedComponent() as? EditorTextField)?.document
-
-    private fun isInputBlank(): Boolean {
-        val document = getInputDocument()
-        return if (document != null) {
-            document.immutableCharSequence.isBlank()
-        } else {
-            view.getInputText().isBlank()
-        }
-    }
-
-    private fun isInputUnchanged(
-        expectedDocument: Document?,
-        expectedStamp: Long,
-        expectedInput: String,
-    ): Boolean {
-        if (expectedDocument != null) {
-            val currentDocument = getInputDocument()
-            return currentDocument === expectedDocument && currentDocument.modificationStamp == expectedStamp
-        }
-        return expectedInput == view.getInputText()
-    }
-
-    private fun invalidatePreview() {
-        readyInputDocument = null
-        readyInputStamp = -1L
-        previewExecutor.cancel()
-        view.stopLoadingIndicator()
-        updatePreviewState(ConvertPreviewState.Pending)
     }
 
     private fun updatePreviewState(state: ConvertPreviewState<JsonToTypeDialogConfig>) {

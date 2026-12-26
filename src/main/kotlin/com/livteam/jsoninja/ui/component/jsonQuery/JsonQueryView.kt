@@ -1,6 +1,7 @@
 package com.livteam.jsoninja.ui.component.jsonQuery
 
 import com.intellij.icons.AllIcons
+import com.intellij.ide.BrowserUtil
 import com.intellij.ide.HelpTooltip
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.ui.ComboBox
@@ -13,21 +14,16 @@ import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import com.intellij.util.ui.JBUI
 import com.livteam.jsoninja.LocalizationBundle
 import com.livteam.jsoninja.model.JsonQueryType
+import com.livteam.jsoninja.ui.component.editor.JsonTreeSearch
 import com.livteam.jsoninja.ui.onboarding.OnboardingTutorialTargetIds
-import java.awt.BorderLayout
 import java.awt.Cursor
 import java.awt.event.KeyAdapter
 import java.net.URI
 import java.util.function.Supplier
 import javax.swing.JComponent
-import javax.swing.JLabel
-import javax.swing.JPanel
+import javax.swing.JButton
 import javax.swing.event.DocumentEvent
 
-/**
- * JSON Query 검색을 위한 View 컴포넌트
- * UI 구성 요소와 사용자 입력 처리를 담당
- */
 class JsonQueryView(parentDisposable: Disposable) {
     companion object {
         private const val QUERY_HISTORY_PROPERTY = "com.livteam.jsoninja.query.history"
@@ -35,39 +31,48 @@ class JsonQueryView(parentDisposable: Disposable) {
         private const val OUTLINE_ERROR = "error"
     }
 
+    private var onQueryChangedCallback: (() -> Unit)? = null
     private var onFieldClearedCallback: (() -> Unit)? = null
     private var onQueryTypeSelectedCallback: ((JsonQueryType) -> Unit)? = null
     private var isUpdatingQueryType = false
 
-    private val jmesPathField: SearchTextField = object : SearchTextField(true, QUERY_HISTORY_PROPERTY) {
+    private val queryField = object : SearchTextField(true, QUERY_HISTORY_PROPERTY) {
+        // SearchTextField normally adds even unexecuted drafts on focus loss or opening history.
+        override fun addCurrentTextToHistory() = Unit
+
+        fun recordSuccess() = super.addCurrentTextToHistory()
+
         override fun onFieldCleared() {
             super.onFieldCleared()
             onFieldClearedCallback?.invoke()
         }
     }
-    private val queryEngineComboBox = ComboBox(JsonQueryType.entries.toTypedArray())
-    private val infoLabel = JLabel(AllIcons.General.ContextHelp)
-    private val panel = JPanel(BorderLayout(4, 0))
+    private val findOption = LocalizationBundle.message("tree.find")
+    private var treeSearch: JsonTreeSearch? = null
+    private var currentEngine = JsonQueryType.JAYWAY_JSONPATH
+    private val queryEngineComboBox = ComboBox<Any>(JsonQueryType.entries.toTypedArray<Any>())
+    private val helpButton = JButton(AllIcons.General.ContextHelp)
+    private val panel = JsonQueryHeader(queryEngineComboBox)
     private val validator: ComponentValidator
     private var currentHelpTooltip: HelpTooltip? = null
 
     init {
-        jmesPathField.name = OnboardingTutorialTargetIds.QUERY_FIELD
-        jmesPathField.textEditor.emptyText.text = LocalizationBundle.message("jmesPathPlaceholder")
+        queryField.name = OnboardingTutorialTargetIds.QUERY_FIELD
 
-        validator = ComponentValidator(parentDisposable).installOn(jmesPathField.textEditor)
-        jmesPathField.addDocumentListener(object : DocumentAdapter() {
+        validator = ComponentValidator(parentDisposable).installOn(queryField.textEditor)
+        queryField.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) {
                 clearValidationError()
+                onQueryChangedCallback?.invoke()
             }
         })
 
-        queryEngineComboBox.renderer = textListCellRenderer<JsonQueryType?> { queryType ->
+        queryEngineComboBox.renderer = textListCellRenderer<Any?> { queryType ->
             when (queryType) {
                 JsonQueryType.JAYWAY_JSONPATH -> LocalizationBundle.message("query.engine.jsonpath")
                 JsonQueryType.JMESPATH -> LocalizationBundle.message("query.engine.jmespath")
                 JsonQueryType.JACKSON_JQ -> LocalizationBundle.message("query.engine.jq")
-                null -> ""
+                else -> queryType?.toString().orEmpty()
             }
         }
         val engineTooltip = LocalizationBundle.message("query.engine.tooltip")
@@ -75,29 +80,81 @@ class JsonQueryView(parentDisposable: Disposable) {
         queryEngineComboBox.accessibleContext.accessibleName = engineTooltip
         queryEngineComboBox.addActionListener {
             if (isUpdatingQueryType) return@addActionListener
-            val selected = queryEngineComboBox.selectedItem as? JsonQueryType ?: return@addActionListener
-            onQueryTypeSelectedCallback?.invoke(selected)
+            val selected = queryEngineComboBox.selectedItem
+            if (selected == findOption) {
+                showTreeFind()
+                treeSearch?.field?.textEditor?.requestFocusInWindow()
+            } else if (selected is JsonQueryType) {
+                showQuery()
+                onQueryTypeSelectedCallback?.invoke(selected)
+            }
         }
 
-        infoLabel.cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
-        infoLabel.border = JBUI.Borders.emptyRight(6)
+        helpButton.cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+        helpButton.border = JBUI.Borders.empty()
+        helpButton.preferredSize = JBUI.size(26, 26)
+        helpButton.isContentAreaFilled = false
+        helpButton.isFocusable = true
+        helpButton.addActionListener {
+            val type = queryEngineComboBox.selectedItem as? JsonQueryType ?: return@addActionListener
+            BrowserUtil.browse(getHelpContent(type).third)
+        }
 
-        panel.add(queryEngineComboBox, BorderLayout.WEST)
-        panel.add(jmesPathField, BorderLayout.CENTER)
-        panel.add(infoLabel, BorderLayout.EAST)
+        panel.setInput(queryField, helpButton)
+    }
+
+    internal fun setToolbar(toolbar: JComponent) = panel.setToolbar(toolbar)
+
+    internal fun setTreeSearch(search: JsonTreeSearch?) {
+        if (treeSearch === search) return
+        if (search == null) {
+            showQuery()
+            updateSelector {
+                queryEngineComboBox.removeItem(findOption)
+                queryEngineComboBox.selectedItem = currentEngine
+            }
+            treeSearch = null
+        } else {
+            treeSearch = search
+            updateSelector { queryEngineComboBox.insertItemAt(findOption, 0) }
+            showTreeFind()
+        }
+    }
+
+    internal fun showTreeFind() {
+        val search = treeSearch ?: return
+        onQueryChangedCallback?.invoke()
+        clearValidationError()
+        updateSelector { queryEngineComboBox.selectedItem = findOption }
+        panel.setInput(search.field, search.navigation)
+        search.setActive(true)
+    }
+
+    private fun showQuery() {
+        treeSearch?.setActive(false)
+        panel.setInput(queryField, helpButton)
+    }
+
+    private inline fun updateSelector(update: () -> Unit) {
+        isUpdatingQueryType = true
+        try {
+            update()
+        } finally {
+            isUpdatingQueryType = false
+        }
     }
 
     val component: JComponent
         get() = panel
 
     var query: String
-        get() = jmesPathField.text.trim()
+        get() = queryField.text.trim()
         set(value) {
-            jmesPathField.text = value
+            queryField.text = value
         }
 
     fun addKeyListener(listener: KeyAdapter) {
-        jmesPathField.textEditor.addKeyListener(listener)
+        queryField.textEditor.addKeyListener(listener)
     }
 
     fun setOnFieldClearedCallback(callback: () -> Unit) {
@@ -108,54 +165,61 @@ class JsonQueryView(parentDisposable: Disposable) {
         onQueryTypeSelectedCallback = callback
     }
 
-    fun addCurrentTextToHistory() {
-        jmesPathField.addCurrentTextToHistory()
+    fun setOnQueryChangedCallback(callback: () -> Unit) {
+        onQueryChangedCallback = callback
+    }
+
+    fun recordSuccessfulQuery(expression: String) {
+        if (query == expression) queryField.recordSuccess()
+    }
+
+    fun setFiltered(filtered: Boolean) {
+        val hint = if (filtered) LocalizationBundle.message("query.filtered.search.hint") else null
+        queryField.textEditor.toolTipText = hint
+        queryField.textEditor.accessibleContext.accessibleDescription = hint
     }
 
     fun focusQueryField() {
-        jmesPathField.textEditor.requestFocusInWindow()
+        queryField.textEditor.requestFocusInWindow()
     }
 
     fun showValidationError(message: String) {
-        jmesPathField.textEditor.putClientProperty(OUTLINE_PROPERTY, OUTLINE_ERROR)
-        validator.updateInfo(ValidationInfo(message, jmesPathField.textEditor))
+        queryField.textEditor.putClientProperty(OUTLINE_PROPERTY, OUTLINE_ERROR)
+        validator.updateInfo(ValidationInfo(message, queryField.textEditor))
     }
 
     fun clearValidationError() {
-        jmesPathField.textEditor.putClientProperty(OUTLINE_PROPERTY, null)
+        queryField.textEditor.putClientProperty(OUTLINE_PROPERTY, null)
         validator.updateInfo(null)
     }
 
     fun updatePlaceholder(queryType: JsonQueryType) {
-        isUpdatingQueryType = true
-        try {
-            if (queryEngineComboBox.selectedItem != queryType) {
-                queryEngineComboBox.selectedItem = queryType
-            }
-        } finally {
-            isUpdatingQueryType = false
+        currentEngine = queryType
+        if (queryEngineComboBox.selectedItem != findOption) {
+            updateSelector { queryEngineComboBox.selectedItem = queryType }
         }
-
         val key = when (queryType) {
-            JsonQueryType.JAYWAY_JSONPATH -> "queryPlaceholder.jsonpath"
-            JsonQueryType.JMESPATH -> "queryPlaceholder.jmespath"
-            JsonQueryType.JACKSON_JQ -> "queryPlaceholder.jq"
+            JsonQueryType.JAYWAY_JSONPATH -> "query.example.jsonpath"
+            JsonQueryType.JMESPATH -> "query.example.jmespath"
+            JsonQueryType.JACKSON_JQ -> "query.example.jq"
         }
-        jmesPathField.textEditor.emptyText.text = LocalizationBundle.message(key)
+        queryField.textEditor.emptyText.text = LocalizationBundle.message(key)
         clearValidationError()
         updateHelpTooltip(queryType)
     }
 
     fun dispose() {
         clearValidationError()
-        HelpTooltip.dispose(infoLabel)
+        HelpTooltip.dispose(helpButton)
         currentHelpTooltip = null
     }
 
     private fun updateHelpTooltip(queryType: JsonQueryType) {
-        HelpTooltip.dispose(infoLabel)
+        HelpTooltip.dispose(helpButton)
 
         val (title, description, link) = getHelpContent(queryType)
+        queryField.textEditor.accessibleContext.accessibleName = title
+        helpButton.accessibleContext.accessibleName = title
 
         currentHelpTooltip = createHelpTooltip(title, description)
             .setBrowserLink(
@@ -163,7 +227,7 @@ class JsonQueryView(parentDisposable: Disposable) {
                 URI(link).toURL()
             )
 
-        currentHelpTooltip?.installOn(infoLabel)
+        currentHelpTooltip?.installOn(helpButton)
     }
 
     private fun createHelpTooltip(title: String, description: String): HelpTooltip {

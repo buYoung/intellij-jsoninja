@@ -9,6 +9,7 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.editor.Document
 import java.util.WeakHashMap
 import com.livteam.jsoninja.LocalizationBundle
+import com.livteam.jsoninja.ui.component.tab.JsonTabContextFactory
 import com.livteam.jsoninja.ui.component.tab.JsonTabsPresenter
 import com.livteam.jsoninja.ui.component.tab.JsonTabsView
 import com.intellij.openapi.wm.ToolWindowManager
@@ -18,11 +19,11 @@ import com.livteam.jsoninja.services.JsonHelperService
 import com.livteam.jsoninja.services.JsonObjectMapperService
 import com.livteam.jsoninja.services.JsoninjaCoroutineScopeService
 import com.livteam.jsoninja.ui.component.editor.JsonEditorView
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -35,7 +36,7 @@ class JsoninjaPanelPresenter(
     private val formatterService = project.getService(JsonFormatterService::class.java)
     private val helperService = project.getService(JsonHelperService::class.java)
     private val coroutineScope: CoroutineScope = project.service<JsoninjaCoroutineScopeService>().createChildScope()
-    private var textProcessingJob: Job? = null
+    private val textProcessingJobs = WeakHashMap<Document, Job>()
     private val generationRequests = WeakHashMap<Document, Any>()
 
     class GenerationTarget internal constructor(
@@ -47,7 +48,7 @@ class JsoninjaPanelPresenter(
 
     init {
         Disposer.register(parentDisposable) {
-            textProcessingJob?.cancel()
+            textProcessingJobs.clear()
             coroutineScope.cancel()
             generationRequests.clear()
         }
@@ -132,7 +133,9 @@ class JsoninjaPanelPresenter(
 
         if (!isGenerationTargetCurrent(target)) return false
         generationRequests.remove(target.document)
+        textProcessingJobs.remove(target.document)?.cancel()
         target.editor.setText(processedJson)
+        JsonTabContextFactory.clearFilterAfterGeneration(target.editor)
         return true
     }
 
@@ -141,42 +144,37 @@ class JsoninjaPanelPresenter(
         processor: (String) -> String,
     ) {
         val currentEditor = getCurrentEditor() ?: return
-        val jsonText = currentEditor.getText()
-        val documentModificationStamp = currentEditor.editor.document.modificationStamp
-        val trimmedJsonText = jsonText.trim()
-        val isJsonTextEmpty = trimmedJsonText.isBlank() || trimmedJsonText.isEmpty()
+        val document = currentEditor.editor.document
+        val documentModificationStamp = document.modificationStamp
+        val snapshot = document.immutableCharSequence
+        textProcessingJobs.remove(document)?.cancel()
+        if (snapshot.isEmpty()) return
 
-        if (isJsonTextEmpty) return
-
-        textProcessingJob?.cancel()
-        textProcessingJob = coroutineScope.launch {
+        textProcessingJobs[document] = coroutineScope.launch(Dispatchers.EDT) {
             try {
                 val outcome = withContext(Dispatchers.Default) {
+                    val jsonText = snapshot.toString()
+                    if (jsonText.isBlank()) return@withContext null
                     val processedJson = processor(jsonText)
                     val invalidJsonMessage = if (requiresJsonValidation && processedJson == jsonText) {
                         resolveInvalidJsonMessage(jsonText)
                     } else {
                         null
                     }
-                    TextProcessOutcome(processedJson = processedJson, invalidJsonMessage = invalidJsonMessage)
-                }
+                    TextProcessOutcome(processedJson.takeIf { it != jsonText }, invalidJsonMessage)
+                } ?: return@launch
 
-                withContext(Dispatchers.EDT) {
-                    if (project.isDisposed) return@withContext
-                    if (getCurrentEditor() !== currentEditor) return@withContext
-                    if (currentEditor.editor.document.modificationStamp != documentModificationStamp) return@withContext
-                    if (currentEditor.getText() != jsonText) return@withContext
-
-                    if (outcome.invalidJsonMessage != null) {
-                        currentEditor.showErrorHint(outcome.invalidJsonMessage)
-                        return@withContext
-                    }
-                    if (outcome.processedJson != jsonText) {
-                        currentEditor.setText(outcome.processedJson)
-                    }
+                if (project.isDisposed || !tabsPresenter.hasEditor(currentEditor)) return@launch
+                if (currentEditor.editor.document !== document || document.modificationStamp != documentModificationStamp) {
+                    return@launch
                 }
-            } catch (cancellationException: CancellationException) {
-                throw cancellationException
+                if (outcome.invalidJsonMessage != null) {
+                    currentEditor.showErrorHint(outcome.invalidJsonMessage)
+                } else {
+                    outcome.processedJson?.let(currentEditor::setText)
+                }
+            } finally {
+                textProcessingJobs.remove(document, coroutineContext.job)
             }
         }
     }
@@ -212,7 +210,7 @@ class JsoninjaPanelPresenter(
     }
 
     private data class TextProcessOutcome(
-        val processedJson: String,
+        val processedJson: String?,
         val invalidJsonMessage: String?,
     )
 }

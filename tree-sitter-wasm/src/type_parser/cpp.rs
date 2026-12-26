@@ -10,8 +10,12 @@ pub(crate) fn parse(node: Node<'_>, source: &[u8], parameters: &BTreeSet<String>
     let primitive = match raw {
         "bool" => Some(PrimitiveKind::Boolean),
         "char" | "wchar_t" | "char16_t" | "char32_t" | "std::string" | "std::wstring" | "string" => Some(PrimitiveKind::String),
-        "float" | "double" | "long double" => Some(PrimitiveKind::Decimal),
-        "int" | "short" | "short int" | "long" | "long int" | "long long" | "long long int" | "unsigned" | "unsigned int" | "unsigned long" | "unsigned long long" | "signed" | "signed int" | "size_t" | "std::size_t" | "int64_t" | "std::int64_t" | "std::int32_t" | "std::uint64_t" | "std::uint32_t" => Some(PrimitiveKind::Integer),
+        "float" | "double" => Some(PrimitiveKind::Decimal),
+        "int" | "short" | "long" | "unsigned" | "signed" => Some(PrimitiveKind::Integer),
+        _ if matches!(raw.strip_prefix("std::").unwrap_or(raw),
+            "size_t" | "ptrdiff_t" | "int8_t" | "int16_t" | "int32_t" | "int64_t" |
+            "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t") => Some(PrimitiveKind::Integer),
+        _ if node.kind() == "sized_type_specifier" => super::c::sized_number(node, source),
         _ => None,
     };
     if let Some(kind) = primitive { return primitive_type(kind, span(node)); }

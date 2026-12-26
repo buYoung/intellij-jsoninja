@@ -32,12 +32,22 @@ pub fn read_utf8_string(
     pointer: i32,
     length: i32,
 ) -> WasmResult<String> {
-    let bytes = read_bytes(pointer, length)?;
-    String::from_utf8(bytes).map_err(|utf8_error| {
-        WasmRuntimeError::new(
-            WasmErrorCode::InvalidUtf8,
-            format!("Input bytes are not valid UTF-8: {utf8_error}"),
-        )
+    with_utf8_str(pointer, length, |text| Ok(text.to_owned()))
+}
+
+pub fn with_utf8_str<T>(
+    pointer: i32,
+    length: i32,
+    operation: impl FnOnce(&str) -> WasmResult<T>,
+) -> WasmResult<T> {
+    with_bytes(pointer, length, |bytes| {
+        let text = std::str::from_utf8(bytes).map_err(|error| {
+            WasmRuntimeError::new(
+                WasmErrorCode::InvalidUtf8,
+                format!("Input bytes are not valid UTF-8: {error}"),
+            )
+        })?;
+        operation(text)
     })
 }
 
@@ -51,14 +61,51 @@ pub fn write_utf8_string(value: &str) -> WasmResult<i64> {
     Ok(pack_ptr_len(pointer, length))
 }
 
+const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+
+struct JsonBuffer(Vec<u8>);
+
+impl std::io::Write for JsonBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let len = self.0.len();
+        if bytes.len() > MAX_RESULT_BYTES - len {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        if (len + bytes.len()) / 65536 != len / 65536 {
+            crate::source::checkpoint();
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn write_json<T: Serialize>(value: &T) -> WasmResult<i64> {
-    let json_text = serde_json::to_string(value).map_err(|serialization_error| {
-        WasmRuntimeError::new(
-            WasmErrorCode::InternalError,
-            format!("Failed to serialize JSON result: {serialization_error}"),
-        )
+    let mut buffer = JsonBuffer(Vec::with_capacity(1024));
+    serde_json::to_writer(&mut buffer, value).map_err(|error| {
+        let code = if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
+            WasmErrorCode::OutputTooLarge
+        } else {
+            WasmErrorCode::InternalError
+        };
+        WasmRuntimeError::new(code, format!("Failed to serialize JSON result: {error}"))
     })?;
-    write_utf8_string(&json_text)
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        // The host frees by length, not capacity. A boxed byte slice has exactly that layout.
+        let bytes = buffer.0.into_boxed_slice();
+        let len = bytes.len() as i32;
+        Ok(pack_ptr_len(Box::into_raw(bytes) as *mut u8 as i32, len))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (pointer, length) = write_bytes(&buffer.0)?;
+        Ok(pack_ptr_len(pointer, length))
+    }
 }
 
 pub fn last_error_ptr_len() -> i64 {
@@ -81,10 +128,11 @@ pub fn pack_error_code(error_code: WasmErrorCode) -> i64 {
     error_code as i32 as u32 as i64
 }
 
-fn read_bytes(
+fn with_bytes<T>(
     pointer: i32,
     length: i32,
-) -> WasmResult<Vec<u8>> {
+    operation: impl FnOnce(&[u8]) -> WasmResult<T>,
+) -> WasmResult<T> {
     if length < 0 {
         return Err(WasmRuntimeError::new(
             WasmErrorCode::InvalidPointer,
@@ -93,7 +141,7 @@ fn read_bytes(
     }
 
     if length == 0 {
-        return Ok(Vec::new());
+        return operation(&[]);
     }
 
     if pointer <= 0 {
@@ -121,13 +169,18 @@ fn read_bytes(
                 format!("Host buffer at pointer {pointer} is shorter than {length} bytes."),
             ));
         }
-        return Ok(bytes[..length as usize].to_vec());
+        return operation(&bytes[..length as usize]);
     }
 
     #[cfg(target_arch = "wasm32")]
     {
-    let bytes = unsafe { slice::from_raw_parts(pointer as *const u8, length as usize) };
-    Ok(bytes.to_vec())
+        let end = pointer as usize + length as usize;
+        if end > std::arch::wasm32::memory_size(0) * 65536 {
+            return Err(WasmRuntimeError::new(WasmErrorCode::InvalidPointer, "Buffer exceeds WASM memory."));
+        }
+        // The host owns the alloc() buffer and cannot free or modify it until this call returns.
+        let bytes = unsafe { slice::from_raw_parts(pointer as *const u8, length as usize) };
+        operation(bytes)
     }
 }
 

@@ -82,6 +82,11 @@ pub enum TypeReference {
         primitive: PrimitiveKind,
         span: Span,
     },
+    Literal {
+        primitive: PrimitiveKind,
+        literal_value: String,
+        span: Span,
+    },
     Named {
         name: String,
         type_arguments: Vec<TypeReference>,

@@ -10,56 +10,60 @@ internal class TypeToJsonCommentRenderer(private val objectMapper: ObjectMapper)
         document: JsonNode,
         optionalFields: Map<ObjectNode, Set<String>>,
         formatState: JsonFormatState,
-    ): String = renderNode(document, optionalFields, formatState, 0)
+        scope: TypeToJsonGenerationScope = TypeToJsonGenerationScope(),
+    ): String = scope.render { writer ->
+        val minified = formatState == JsonFormatState.UGLIFY
+        val sortKeys = scope.usesSorting(formatState)
+        val indent = if (minified) "" else " ".repeat(scope.indentSize)
 
-    private fun renderNode(
-        node: JsonNode,
-        optionalFields: Map<ObjectNode, Set<String>>,
-        formatState: JsonFormatState,
-        depth: Int,
-    ): String {
-        val isMinified = formatState == JsonFormatState.UGLIFY
-        if (node is ObjectNode) {
-            val fields = node.properties().toList().let { entries ->
-                if (formatState.usesSorting()) entries.sortedBy { it.key } else entries
-            }
-            if (fields.isEmpty()) return "{}"
-            val indentation = "  ".repeat(depth + 1)
-            val lines = fields.mapIndexed { index, field ->
-                val isOptional = field.key in optionalFields[node].orEmpty()
-                val value = if (isOptional && isMinified) {
-                    encodeJson(field.value)
-                } else renderNode(field.value, optionalFields, formatState, depth + 1)
-                val separator = if (isMinified) ":" else ": "
-                val suffix = if (index < fields.lastIndex) "," else ""
-                val property = encodeJson(field.key) + separator + value + suffix
-                when {
-                    isOptional && isMinified -> "/*" + property.replace("*/", "*\\/") + "*/"
-                    isOptional -> (indentation + property).lines().joinToString("\n") { line ->
-                        indentation + "// " + line.removePrefix(indentation)
-                    }
-                    isMinified -> property
-                    else -> indentation + property
+        fun writeValue(value: Any, inBlockComment: Boolean) {
+            val encoded = objectMapper.writeValueAsString(value)
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029")
+            writer.write(if (inBlockComment) encoded.replace("*/", "*\\/") else encoded)
+        }
+
+        fun fitsOnOneLine(node: JsonNode): Boolean = when {
+            node.isArray -> node.all(::fitsOnOneLine)
+            node.isObject -> node.isEmpty
+            else -> true
+        }
+
+        // Carry the line-comment prefix into nested values rather than buffering each subtree.
+        fun writeNode(node: JsonNode, prefix: String, inBlockComment: Boolean) {
+            scope.checkCancellation()
+            val childPrefix = prefix + indent
+            if (node is ObjectNode) {
+                writer.write("{")
+                val entries = if (sortKeys) node.properties().sortedBy { it.key } else node.properties()
+                entries.forEachIndexed { index, field ->
+                    val optional = !inBlockComment && field.key in optionalFields[node].orEmpty()
+                    val linePrefix = if (optional && !minified) childPrefix + "// " else childPrefix
+                    if (!minified) writer.write("\n$linePrefix")
+                    if (optional && minified) writer.write("/*")
+                    val inBlock = inBlockComment || (optional && minified)
+                    writeValue(field.key, inBlock)
+                    writer.write(if (minified) ":" else ": ")
+                    writeNode(field.value, linePrefix, inBlock)
+                    if (index < node.size() - 1) writer.write(",")
+                    if (optional && minified) writer.write("*/")
                 }
-            }
-            return if (isMinified) "{" + lines.joinToString("") + "}" else {
-                "{\n" + lines.joinToString("\n") + "\n" + "  ".repeat(depth) + "}"
+                if (!minified && !node.isEmpty) writer.write("\n$prefix")
+                writer.write("}")
+            } else if (node.isArray) {
+                writer.write("[")
+                val inline = minified || formatState.usesCompactArrays() && fitsOnOneLine(node)
+                node.forEachIndexed { index, value ->
+                    if (index > 0) writer.write(if (inline && !minified) ", " else ",")
+                    if (!inline) writer.write("\n$childPrefix")
+                    writeNode(value, childPrefix, inBlockComment)
+                }
+                if (!inline && !node.isEmpty) writer.write("\n$prefix")
+                writer.write("]")
+            } else {
+                writeValue(node, inBlockComment)
             }
         }
-        if (node.isArray) {
-            if (node.isEmpty) return "[]"
-            val elements = node.map { renderNode(it, optionalFields, formatState, depth + 1) }
-            if (isMinified || formatState.usesCompactArrays() && elements.none { it.contains('\n') }) {
-                return elements.joinToString(if (isMinified) "," else ", ", "[", "]")
-            }
-            val indentation = "  ".repeat(depth + 1)
-            return "[\n" + elements.joinToString(",\n") { indentation + it } + "\n" + "  ".repeat(depth) + "]"
-        }
-        return encodeJson(node)
+        writeNode(document, "", false)
     }
-    private fun encodeJson(value: Any): String = objectMapper.writeValueAsString(value)
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-
 }
-

@@ -1,5 +1,6 @@
 package com.livteam.jsoninja.ui.dialog.convertType
 
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.util.Disposer
 import com.intellij.ui.components.JBCheckBox
@@ -115,7 +116,14 @@ class JsonToTypeDialogView(
         nullableCheckBox.addActionListener { onStateChanged?.invoke() }
         namingConventionComboBox.addActionListener { notifyStateChanged() }
         annotationStyleComboBox.addActionListener { notifyStateChanged() }
-        inputEditorView.setOnContentChangeCallback { onStateChanged?.invoke() }
+        // The content callback materializes the entire JSON on every edit; preview only needs a stamp here.
+        val inputListener = object : com.intellij.openapi.editor.event.DocumentListener {
+            override fun documentChanged(event: com.intellij.openapi.editor.event.DocumentEvent) {
+                onStateChanged?.invoke()
+            }
+        }
+        inputEditorView.editor.addDocumentListener(inputListener)
+        Disposer.register(inputEditorView) { inputEditorView.editor.removeDocumentListener(inputListener) }
     }
 
     fun applyConfig(config: JsonToTypeDialogConfig) {
@@ -145,6 +153,9 @@ class JsonToTypeDialogView(
         )
     }
 
+    val inputDocument: Document
+        get() = inputEditorView.editor.document
+
     fun setInputText(text: String) {
         inputEditorView.setText(text)
     }
@@ -165,10 +176,6 @@ class JsonToTypeDialogView(
 
     fun showLoadingPreview() {
         workspace.showLoadingPreview()
-    }
-
-    fun stopLoadingIndicator() {
-        workspace.stopLoadingIndicator()
     }
 
     fun showErrorPreview(message: String) {

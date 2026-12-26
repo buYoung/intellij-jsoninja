@@ -23,6 +23,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import javax.swing.JComponent
 import javax.swing.SwingUtilities
+import kotlinx.coroutines.Job
 
 /**
  * 하나의 JSON Diff 비교 세션.
@@ -34,7 +35,8 @@ import javax.swing.SwingUtilities
 class JsonDiffSession(
     val leftDocument: Document,
     val rightDocument: Document,
-    shouldAutoSort: Boolean
+    shouldAutoSort: Boolean,
+    internal val isPreparedInput: Boolean = false
 ) {
     /**
      * 수동 정렬 직전 텍스트와 정렬 직후 Document stamp
@@ -51,6 +53,11 @@ class JsonDiffSession(
         val errorMessage: String? = null
     )
 
+    private data class ArrayOrderSnapshot(val rightText: String, val alignedStamp: Long)
+
+    internal var manualSortJob: Job? = null
+    private var arrayOrderSnapshot: ArrayOrderSnapshot? = null
+    private var needsInitialFormatting = !isPreparedInput
     private val generation = AtomicLong()
     private val pendingWorkListeners = CopyOnWriteArrayList<() -> Unit>()
 
@@ -99,6 +106,12 @@ class JsonDiffSession(
         return !isClosed && generation.get() == expectedGeneration
     }
 
+    internal fun takeInitialFormatting(): Boolean {
+        val shouldFormat = needsInitialFormatting
+        needsInitialFormatting = false
+        return shouldFormat
+    }
+
     fun changeSortMode(newSortMode: JsonDiffSortMode) {
         sortMode = newSortMode
         invalidatePendingWork()
@@ -118,7 +131,10 @@ class JsonDiffSession(
      * 대기 중이거나 계산 중인 정렬 결과를 무효화하고 새 generation을 반환합니다.
      */
     fun invalidatePendingWork(): Long {
+        needsInitialFormatting = false
         val nextGeneration = generation.incrementAndGet()
+        manualSortJob?.cancel()
+        manualSortJob = null
         pendingWorkListeners.forEach { it() }
         return nextGeneration
     }
@@ -126,6 +142,21 @@ class JsonDiffSession(
     fun addPendingWorkListener(parentDisposable: Disposable, listener: () -> Unit) {
         pendingWorkListeners.add(listener)
         Disposer.register(parentDisposable) { pendingWorkListeners.remove(listener) }
+    }
+
+    internal fun onDocumentEdited(side: Side) {
+        manualSortJob?.cancel()
+        clearRestoreSnapshot()
+        if (side == Side.RIGHT) arrayOrderSnapshot = null
+    }
+
+    // 배열 정합은 오른쪽만 재배열한다. 왼쪽만 편집한 경우에도 오른쪽 원래 순서는 유지한다.
+    internal fun originalArrayOrder(): String? = arrayOrderSnapshot
+        ?.takeIf { !isClosed && rightDocument.modificationStamp == it.alignedStamp }
+        ?.rightText
+
+    internal fun rememberArrayOrder(rightText: String?) {
+        arrayOrderSnapshot = rightText?.let { ArrayOrderSnapshot(it, rightDocument.modificationStamp) }
     }
 
     fun replaceRestoreSnapshot(snapshot: RestoreSnapshot) {
@@ -272,6 +303,7 @@ class JsonDiffSession(
 
     fun close() {
         isClosed = true
+        arrayOrderSnapshot = null
         restoreSnapshot = null
         invalidatePendingWork()
     }

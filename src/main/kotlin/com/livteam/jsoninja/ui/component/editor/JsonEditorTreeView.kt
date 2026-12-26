@@ -29,7 +29,6 @@ import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.TreeUIHelper
 import com.intellij.ui.awt.RelativePoint
 import com.intellij.ui.components.JBScrollPane
-import com.intellij.ui.speedSearch.SpeedSearchUtil
 import com.intellij.ui.treeStructure.Tree
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.tree.TreeUtil
@@ -39,6 +38,7 @@ import com.livteam.jsoninja.services.JsonFormatterService
 import com.livteam.jsoninja.services.JsonHelperService
 import com.livteam.jsoninja.services.JsoninjaCoroutineScopeService
 import com.livteam.jsoninja.settings.JsoninjaSettingsState
+import com.livteam.jsoninja.utils.ClipboardCopyRequest
 import java.awt.BorderLayout
 import java.awt.Color
 import java.awt.Font
@@ -50,11 +50,14 @@ import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JTree
 import javax.swing.SwingUtilities
+import javax.swing.event.TreeExpansionEvent
+import javax.swing.event.TreeWillExpandListener
 import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeModel
+import javax.swing.tree.ExpandVetoException
 import javax.swing.tree.TreePath
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -64,9 +67,10 @@ class JsonEditorTreeView(
 ) : JPanel(), Disposable {
     companion object {
         private const val TREE_ROOT_LABEL = "ROOT"
-        private const val MAX_INITIAL_EXPAND_ROWS = 500
+        private const val MAX_INITIAL_EXPAND_ROWS = JSON_TREE_PAGE_SIZE
         private const val MAX_MANUAL_EXPAND_ROWS = 2_000
         private const val COPY_HINT_TIMEOUT_MS = 1_800
+        private const val MAX_HIGHLIGHT_FRAGMENTS = 128
     }
 
     private var currentTreeFont: Font = EditorColorsManager.getInstance().globalScheme.getFont(EditorFontType.PLAIN)
@@ -78,6 +82,10 @@ class JsonEditorTreeView(
     private var keywordAttributes: SimpleTextAttributes = SimpleTextAttributes.REGULAR_ATTRIBUTES
     private var placeholderAttributes: SimpleTextAttributes = SimpleTextAttributes.REGULAR_ATTRIBUTES
     private var onSwitchToTextRequested: ((line: Int?, column: Int?) -> Unit)? = null
+    private var expansionRowLimit: Int? = null
+    private var isModelCurrent: () -> Boolean = { false }
+    @Volatile
+    private var copyJob: Job? = null
     private val coroutineScope = project.service<JsoninjaCoroutineScopeService>().createChildScope()
     @Volatile
     private var isDisposed = false
@@ -98,6 +106,10 @@ class JsonEditorTreeView(
         viewport.background = currentBackground
     }
 
+    internal val search by lazy {
+        JsonTreeSearch(treeView, coroutineScope) { !isDisposed && !project.isDisposed && isModelCurrent() }
+    }
+
     val focusTarget: JComponent
         get() = treeView
 
@@ -116,15 +128,17 @@ class JsonEditorTreeView(
 
     private fun installTreeInteractions() {
         val treeUIHelper = TreeUIHelper.getInstance()
-        treeUIHelper.installTreeSpeedSearch(
-            treeView,
-            { path ->
-                val last = path.lastPathComponent
-                (last as? LazyJsonTreeNode)?.displayText ?: last?.toString().orEmpty()
-            },
-            true,
-        )
         treeUIHelper.installSmartExpander(treeView)
+        // SmartExpander can recursively expand a single child outside the bounded queue.
+        treeView.addTreeWillExpandListener(object : TreeWillExpandListener {
+            override fun treeWillExpand(event: TreeExpansionEvent) {
+                val limit = expansionRowLimit ?: return
+                val count = treeView.model.getChildCount(event.path.lastPathComponent)
+                if (treeView.rowCount + count > limit) throw ExpandVetoException(event)
+            }
+
+            override fun treeWillCollapse(event: TreeExpansionEvent) = Unit
+        })
         treeUIHelper.installSelectionSaver(treeView)
 
         treeView.addMouseListener(object : MouseAdapter() {
@@ -141,7 +155,7 @@ class JsonEditorTreeView(
         PopupHandler.installPopupMenu(treeView, createTreePopupGroup(), ActionPlaces.POPUP)
     }
 
-    private fun createTreePopupGroup(): DefaultActionGroup {
+    internal fun createTreePopupGroup(): DefaultActionGroup {
         return DefaultActionGroup().apply {
             add(object : DumbAwareAction(LocalizationBundle.messagePointer("tree.action.copy.key")) {
                 override fun actionPerformed(e: AnActionEvent) {
@@ -150,7 +164,7 @@ class JsonEditorTreeView(
                 }
 
                 override fun update(e: AnActionEvent) {
-                    e.presentation.isEnabled = !selectedJsonNode()?.rawKeyName.isNullOrEmpty()
+                    e.presentation.isEnabled = selectedJsonNode()?.rawKeyName != null
                 }
 
                 override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
@@ -286,27 +300,33 @@ class JsonEditorTreeView(
     }
 
     private fun selectedJsonNode(): LazyJsonTreeNode? {
-        return treeView.selectionPath?.lastPathComponent as? LazyJsonTreeNode
+        if (isDisposed || project.isDisposed || !isModelCurrent()) return null
+        val path = treeView.selectionPath ?: return null
+        if (path.getPathComponent(0) !== treeView.model.root) return null
+        return (path.lastPathComponent as? LazyJsonTreeNode)?.takeIf { it.jsonNode != null }
     }
 
     private fun copySerializedSubtreeAsync(jsonNode: JsonNode) {
         if (isDisposed || project.isDisposed) return
+        val request = ClipboardCopyRequest()
+        val model = treeView.model
+        copyJob?.cancel()
         val formatState = project.service<JsonHelperService>().getJsonFormatState()
         val formatterService = project.service<JsonFormatterService>()
         val modalityState = ModalityState.stateForComponent(treeView)
-        coroutineScope.launch {
-            try {
-                val serialized = withContext(Dispatchers.Default) {
-                    formatterService.formatJsonNode(jsonNode, formatState)
-                }
-                withContext(Dispatchers.EDT + modalityState.asContextElement()) {
-                    if (isDisposed || project.isDisposed) return@withContext
-                    copyToClipboardAndHint(serialized, LocalizationBundle.message("tree.copied.value"))
-                }
-            } catch (cancellationException: CancellationException) {
-                throw cancellationException
+        copyJob = coroutineScope.launch {
+            val serialized = withContext(Dispatchers.Default) {
+                val text = formatterService.formatJsonNode(jsonNode, formatState)
+                (model as? JsonEditorTreeModel)?.restorePlaceholders(text) ?: text
             }
-        }
+            withContext(Dispatchers.EDT + modalityState.asContextElement()) {
+                if (isDisposed || project.isDisposed || !request.isCurrent ||
+                    model !== treeView.model || !isModelCurrent()
+                ) return@withContext
+                copyJob = null
+                copyToClipboardAndHint(serialized, LocalizationBundle.message("tree.copied.value"))
+            }
+        }.also(request::track)
     }
 
     private fun copyToClipboardAndHint(text: String, hintMessage: String) {
@@ -397,19 +417,28 @@ class JsonEditorTreeView(
     }
 
     fun setTreeModel(treeModel: DefaultTreeModel) {
+        setTreeModel(treeModel) { true }
+    }
+
+    internal fun setTreeModel(treeModel: DefaultTreeModel, isCurrentDocument: () -> Boolean) {
+        copyJob?.cancel()
+        isModelCurrent = isCurrentDocument
         treeView.emptyText.clear()
         treeView.model = treeModel
         expandRowsBounded(treeModel, MAX_INITIAL_EXPAND_ROWS)
+        search.modelChanged()
     }
 
     fun setEmptyState() {
+        copyJob?.cancel()
+        isModelCurrent = { false }
         treeView.emptyText.clear()
         treeView.model = DefaultTreeModel(DefaultMutableTreeNode(TREE_ROOT_LABEL))
+        search.modelChanged()
     }
 
     fun setInvalidJsonState(line: Int?, column: Int?) {
-        treeView.model = DefaultTreeModel(DefaultMutableTreeNode(TREE_ROOT_LABEL))
-        treeView.emptyText.clear()
+        setEmptyState()
         val errorMessage = if (line != null && column != null) {
             LocalizationBundle.message("tree.error.invalid.json.location", line, column)
         } else {
@@ -464,13 +493,13 @@ class JsonEditorTreeView(
             return
         }
 
-        val pendingPaths = ArrayDeque<TreePath>(initialRowCount)
-        for (rowIndex in 0 until initialRowCount) {
-            val path = treeView.getPathForRow(rowIndex) ?: continue
-            val node = path.lastPathComponent
-            if (!treeModel.isLeaf(node)) {
-                pendingPaths.addLast(path)
-            }
+        // Already expanded descendants are visited by the queue; seed only the hidden root's children.
+        val root = treeModel.root
+        val rootPath = TreePath(root)
+        val pendingPaths = ArrayDeque<TreePath>()
+        for (index in 0 until treeModel.getChildCount(root)) {
+            val node = treeModel.getChild(root, index)
+            if (!treeModel.isLeaf(node)) pendingPaths.addLast(rootPath.pathByAddingChild(node))
         }
 
         expandPendingPaths(treeModel, pendingPaths, maxTotalRows)
@@ -502,7 +531,12 @@ class JsonEditorTreeView(
                 if (treeView.rowCount + childCount > maxTotalRows) {
                     continue
                 }
-                treeView.expandPath(path)
+                expansionRowLimit = maxTotalRows
+                try {
+                    treeView.expandPath(path)
+                } finally {
+                    expansionRowLimit = null
+                }
                 expandedNodeCount += 1
             }
 
@@ -544,48 +578,44 @@ class JsonEditorTreeView(
                 null -> Unit
                 else -> append(value.toString(), SimpleTextAttributes.REGULAR_ATTRIBUTES)
             }
-
-            SpeedSearchUtil.applySpeedSearchHighlighting(tree, this, false, selected)
         }
 
         private fun renderJsonNode(node: LazyJsonTreeNode) {
-            if (node.keyText.isNotEmpty()) {
+            if (node.valueKind == JsonTreeValueKind.RANGE) {
                 append(node.keyText, keyAttributes)
+                return
             }
+            appendMatches(node.keyText, keyAttributes)
+            val attributes = when (node.valueKind) {
+                JsonTreeValueKind.OBJECT, JsonTreeValueKind.ARRAY -> {
+                    append(node.displayText.substring(node.keyText.length), SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    return
+                }
+                JsonTreeValueKind.STRING -> stringAttributes
+                JsonTreeValueKind.NUMBER -> numberAttributes
+                JsonTreeValueKind.BOOLEAN, JsonTreeValueKind.NULL -> keywordAttributes
+                JsonTreeValueKind.PLACEHOLDER -> placeholderAttributes
+                else -> SimpleTextAttributes.GRAYED_ATTRIBUTES
+            }
+            append(" : ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+            appendMatches(node.valueText.orEmpty(), attributes)
+        }
 
-            when (node.valueKind) {
-                JsonTreeValueKind.OBJECT -> {
-                    append(" {${node.containerCount}}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                }
-                JsonTreeValueKind.ARRAY -> {
-                    append(" [${node.containerCount}]", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                }
-                JsonTreeValueKind.EMPTY_OBJECT -> {
-                    append(" : ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                    append("{}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                }
-                JsonTreeValueKind.EMPTY_ARRAY -> {
-                    append(" : ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                    append("[]", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                }
-                JsonTreeValueKind.STRING -> {
-                    append(" : ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                    append(node.valueText.orEmpty(), stringAttributes)
-                }
-                JsonTreeValueKind.NUMBER -> {
-                    append(" : ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                    append(node.valueText.orEmpty(), numberAttributes)
-                }
-                JsonTreeValueKind.BOOLEAN,
-                JsonTreeValueKind.NULL -> {
-                    append(" : ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                    append(node.valueText.orEmpty(), keywordAttributes)
-                }
-                JsonTreeValueKind.PLACEHOLDER -> {
-                    append(" : ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                    append(node.valueText.orEmpty(), placeholderAttributes)
+        private fun appendMatches(text: String, attributes: SimpleTextAttributes) {
+            val term = search.highlight
+            var start = 0
+            if (term.isNotEmpty()) {
+                // A repeated character in a long value must not create a Swing fragment per character.
+                while (start < text.length && fragmentCount < MAX_HIGHLIGHT_FRAGMENTS) {
+                    val index = text.indexOf(term, start, ignoreCase = true)
+                    if (index < 0) break
+                    if (start < index) append(text.substring(start, index), attributes)
+                    start = index + term.length
+                    val style = attributes.style or SimpleTextAttributes.STYLE_SEARCH_MATCH
+                    append(text.substring(index, start), attributes.derive(style, null, null, null))
                 }
             }
+            if (start < text.length) append(text.substring(start), attributes)
         }
     }
 }

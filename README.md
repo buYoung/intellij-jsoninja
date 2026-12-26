@@ -1,95 +1,51 @@
-# JSON Ninja
+# JSONinja
 
 ![Build Status](https://github.com/buYoung/intellij-jsoninja/workflows/Build/badge.svg)
-[![Version](https://img.shields.io/jetbrains/plugin/v/26715.svg)](https://plugins.jetbrains.com/plugin/26715)
-[![Downloads](https://img.shields.io/jetbrains/plugin/d/26715.svg)](https://plugins.jetbrains.com/plugin/26715)
+[![Version](https://img.shields.io/jetbrains/plugin/v/26715.svg)](https://plugins.jetbrains.com/plugin/26715-jsoninja)
+[![Downloads](https://img.shields.io/jetbrains/plugin/d/26715.svg)](https://plugins.jetbrains.com/plugin/26715-jsoninja)
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/C0C21TTT0W)
 
-
-## Introduction
-
-JSON Ninja is a JSON processing plugin for JetBrains IDEs. This plugin provides the following core features to help developers handle JSON data more easily:
-
-### Key Features
-
-- **JSON Prettify**:
-  - Formats JSON data nicely for readability
-  - (+1.0.3) Auto-formatting on paste
-- **JSON Uglify**: Compresses JSON data into a single line
-- **JSON Escape**: Escapes JSON strings
-- **JSON Unescape**: Restores escaped JSON strings to their original form
-- **JMES Path / Jayway JsonPath**: Advanced search and filtering within JSON data, selectable query engine
-- **JSON Diff Viewer**: Compare JSON in editor tab or window view with auto-formatting and optional key sorting
-- **Multi-tab JSON Editor**: Add/close tabs and manage multiple JSON documents in the tool window
-- **JSON Generator**: Generates JSON data with configurable root type, depth, property/element counts
-- **Copy JSON Query**: Copy JsonPath/JMESPath for the element under cursor from the editor context menu or hover tooltip
-- **Large File Guardrails**: Paste pre-processing and diff formatting honor size checks with optional warnings
-
-## Development Checklist
-- [x] Created project using [IntelliJ Platform Plugin Template][template].
-- [x] Reviewed [template documentation][template].
-- [x] Modified `pluginGroup` and `pluginName` in [`./gradle.properties`], `id` in [`./src/main/resources/META-INF/plugin.xml`], and the source package in [`./src/main/kotlin`].
-- [x] Updated the plugin description in `README` ([Reference][docs:plugin-description]).
-- [x] Reviewed [Legal Agreements](https://plugins.jetbrains.com/docs/marketplace/legal-agreements.html?from=IJPluginTemplate).
-- [x] Performed the first [manual plugin deployment](https://plugins.jetbrains.com/docs/intellij/publishing-plugin.html?from=IJPluginTemplate).
-- [x] Set `MARKETPLACE_ID` in the README badges above. Can be obtained after the plugin is published on JetBrains Marketplace.
-- [ ] Set up [secrets](https://github.com/JetBrains/intellij-platform-plugin-template#environment-variables) related to [plugin signing](https://plugins.jetbrains.com/docs/intellij/plugin-signing.html?from=IJPluginTemplate).
-- [ ] Set up [deployment token](https://plugins.jetbrains.com/docs/marketplace/plugin-upload.html?from=IJPluginTemplate).
-- [ ] Click the <kbd>Watch</kbd> button on the [IntelliJ Platform Plugin Template][template] to receive notifications about new features and fixes.
+[한국어](README_ko.md)
 
 <!-- Plugin description -->
-JSONinja is a powerful JSON processing plugin for JetBrains IDEs.  
-It provides advanced tools for JSON data manipulation, allowing you to work efficiently without disrupting your development workflow.
+JSONinja helps you inspect API responses, compare configuration files, and generate sample JSON in JetBrains IDEs.
 
-Key Features:  
-• JSON Prettify: Format JSON data for improved readability  
-• JSON Uglify: Compress JSON data into a single line for transmission or storage  
-• JSON Escape/Unescape: Process and restore escaped JSON strings  
-• JMES Path / Jayway JsonPath Support: Find and filter specific values within complex JSON data  
-• JSON Diff Viewer: Show diffs in an editor tab or a separate window with automatic formatting  
-• Multi-tab Interface: Work with multiple JSON documents simultaneously  
-• JSON Generator: Configure root type, depth, and counts to generate sample JSON  
-• Copy JSON Query: Quickly copy JsonPath/JMESPath for the current cursor position  
-• Advanced Formatting Options: Customize indentation size, key sorting, compact arrays, and paste formatting
-
-[Under Development]  
-• Enhanced JSON Validation  
-• JSON Schema Support  
-• JSON to Various Format Converters  
-• History and Favorites Management
-
-JSONinja is ideal for analyzing REST API responses, editing configuration files, and performing data transformation tasks. Streamline your JSON-related work with our intuitive and efficient interface!
-
-**The Birth of JSONinja** 😄  
-Inspired by the need for reliable JSON tools! When we faced compatibility challenges with existing solutions after an IDE update, we saw an opportunity to create something new. Our development journey took a bit longer than expected, but we're excited to finally share JSONinja with the community. Sometimes the best tools come from personal necessity!
+- **Explore data.** Open copies of JSON and JSON5 files or load JSON from an API. Work in separate tabs and switch between text and tree views.
+- **Format JSON.** Pretty-print or minify JSON, escape or unescape strings, and configure indentation, key sorting, compact arrays, and formatting on paste.
+- **Query JSON.** Filter data with Jayway JsonPath, JMESPath, or jq (jackson-jq). Copy a field's path in the selected query language.
+- **Compare documents.** Open a JSON diff in an editor tab or a separate window, with options to sort keys and ignore array order.
+- **Generate samples.** Choose a root type, depth, and field or element counts for random data, or generate examples from a JSON Schema. Paste a schema or load one by URL or from SchemaStore.
+- **Convert types.** Infer type declarations from JSON or generate sample JSON from declarations. The 11 supported languages and formats are Kotlin, Java, TypeScript, Go, C, C++, C#, Python, Rust, Scala, and JSDoc.
 <!-- Plugin description end -->
 
 ## Installation
 
-- Using the IDE's built-in plugin system:
+Use a JetBrains IDE with JSON support and IntelliJ Platform build 243 (2024.3) or later. Check [JetBrains Marketplace](https://plugins.jetbrains.com/plugin/26715-jsoninja) for a version compatible with your IDE.
 
-  <kbd>Settings/Preferences</kbd> > <kbd>Plugins</kbd> > <kbd>Marketplace</kbd> > <kbd>Search for "jsoninja"</kbd> >
-  <kbd>Install</kbd>
+- **In the IDE:** Open **Settings → Plugins → Marketplace**, search for **JSONinja**, and click **Install**.
+- **From the website:** With your IDE running, use the install button on the Marketplace page.
+- **From disk:** Download a compatible ZIP from [JSONinja versions](https://plugins.jetbrains.com/plugin/26715-jsoninja/versions). In **Settings → Plugins**, open the gear menu, choose **Install Plugin from Disk…**, and select the ZIP.
 
-- Using JetBrains Marketplace:
+## Try a query
 
-  Go to the [JetBrains Marketplace](https://plugins.jetbrains.com/plugin/26715) page and click the <kbd>Install to ...</kbd> button if your IDE is running.
+1. Open a project and choose **View → Tool Windows → JSONinja**.
+2. Paste `{"items":[{"name":"Alpha"},{"name":"Beta"}]}` into an empty tab.
+3. Select **jq** next to the query field, enter `.items | map(.name)`, and press **Enter**. The tab shows the names as a JSON array: `["Alpha", "Beta"]`.
+4. Enter `.[0]` and press **Shift+Enter** to search the displayed array. The result is `"Alpha"`. **Enter** alone searches the original JSON.
+5. Press **Esc** in the query field to return to the original JSON. The selected query engine stays set to **jq** until you change it.
 
-  Alternatively, download the [latest release](https://plugins.jetbrains.com/plugin/MARKETPLACE_ID/versions) from the JetBrains Marketplace versions page and install it manually using
-  <kbd>Settings/Preferences</kbd> > <kbd>Plugins</kbd> > <kbd>⚙️</kbd> > <kbd>Install Plugin from Disk...</kbd>.
+## Editor actions
 
+- **Copy a path:** Right-click a field in the tool window's text editor or in a JSON file. The copy action uses the selected query engine.
+- **Format or compare:** In the IDE's file editor, right-click and open **JSONinja**. These actions use the selected JSON or, if nothing is selected, the entire document.
+- **Convert types:** Choose **Type Conversion** from the tool window toolbar, the file editor's context menu, or the IDE's **Tools** menu.
 
 ## For Developers
 
-### Documentation
-- [Development Guide](docs/DEVELOPMENT_GUIDE.md) - How to set up and develop the plugin
-- [Project Structure](docs/PROJECT_STRUCTURE.md) - Understanding the codebase organization
+We welcome contributions! Before submitting a pull request, see the [Development Guide](docs/DEVELOPMENT_GUIDE.md) for setup and build instructions and [Project Structure](docs/PROJECT_STRUCTURE.md) for the code layout.
 
-### Contributing
-We welcome contributions! Please check our development guides before submitting pull requests.
+## The Birth of JSONinja
 
----
-This plugin is based on the [IntelliJ Platform Plugin Template][template].
+We started JSONinja when an IDE update caused compatibility problems with the JSON tools we used. This plugin is based on the [IntelliJ Platform Plugin Template][template].
 
 [template]: https://github.com/JetBrains/intellij-platform-plugin-template
-[docs:plugin-description]: https://plugins.jetbrains.com/docs/intellij/plugin-user-experience.html#plugin-description-and-presentation

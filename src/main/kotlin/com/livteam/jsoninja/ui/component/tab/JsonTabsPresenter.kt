@@ -7,6 +7,8 @@ import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.util.ui.JBUI
 import com.livteam.jsoninja.services.JsonFormatterService
 import com.livteam.jsoninja.services.JsonHelperService
@@ -45,7 +47,6 @@ class JsonTabsPresenter(
     )
 
     private val tabContexts = mutableMapOf<Component, TabUiState>()
-    private val tabFileExtensions = mutableMapOf<Component, String?>()
 
     companion object {
         private const val TAB_TITLE_PREFIX = "JSON "
@@ -63,7 +64,6 @@ class JsonTabsPresenter(
         Disposer.register(parentDisposable) {
             coroutineScope.cancel()
             tabContexts.clear()
-            tabFileExtensions.clear()
         }
     }
 
@@ -100,6 +100,17 @@ class JsonTabsPresenter(
         )
     }
 
+    internal fun addFileCopyTab(file: VirtualFile, content: String) {
+        addNewTabInternal(
+            index = view.tabCount,
+            content = content,
+            fileExtension = file.extension,
+            customTitle = file.name,
+            tooltip = file.presentableUrl,
+            isFileCopy = true,
+        )
+    }
+
     private fun addNewTabInternal(
         index: Int,
         content: String = "",
@@ -107,8 +118,9 @@ class JsonTabsPresenter(
         customTitle: String? = null,
         tooltip: String? = null,
         shouldRequestFocus: Boolean = true,
+        isFileCopy: Boolean = false,
     ): JsonEditorView {
-        val title = customTitle?.takeIf { it.isNotBlank() } ?: "$TAB_TITLE_PREFIX${tabCounter++}"
+        val title = customTitle?.takeIf { it.isNotBlank() } ?: nextAutomaticTitle()
         val tabContext = tabContextFactory.create(
             title = title,
             content = content,
@@ -116,8 +128,13 @@ class JsonTabsPresenter(
             onTabContentChangedListener = onTabContentChangedListener
         )
 
+        tabContext.hasAutomaticTitle = customTitle.isNullOrBlank()
+        tabContext.fileExtension = fileExtension
+        if (isFileCopy) {
+            // Snapshot after the editor has normalized line endings. Immutable text shares document storage.
+            tabContext.initialFileText = tabContext.editor.editor.document.immutableCharSequence
+        }
         tabContexts[tabContext.panel] = tabContext
-        tabFileExtensions[tabContext.panel] = fileExtension
 
         view.insertEditorTab(title, tabContext.panel, index, tooltip)
         tabContext.panel.border = JBUI.Borders.empty()
@@ -142,46 +159,60 @@ class JsonTabsPresenter(
     }
 
     fun closeOtherTabs(keepComponent: Component) {
+        val targets = view.getAllTabComponents().filter { it !== keepComponent }
         launchOnEdt {
-            val componentsToClose = view.getAllTabComponents().filter { it !== keepComponent }
-            if (componentsToClose.isEmpty()) return@launchOnEdt
-
-            isBulkClosingTabs = true
-            try {
-                for (component in componentsToClose) {
-                    disposeTabComponent(component)
-                    view.removeTab(component)
-                }
-            } finally {
-                isBulkClosingTabs = false
-            }
-
-            val keptIndex = view.indexOfComponent(keepComponent)
-            if (keptIndex != -1) {
-                view.selectedIndex = keptIndex
-            }
+            if (!isOpen(keepComponent) || !canDiscardTabs(targets) || !isOpen(keepComponent)) return@launchOnEdt
+            removeTabs(targets)
+            view.selectedIndex = view.indexOfComponent(keepComponent)
             getCurrentEditor()?.let(::requestFocusOnEditor)
         }
     }
 
     fun closeAllTabs() {
+        val targets = view.getAllTabComponents()
         launchOnEdt {
-            val allComponents = view.getAllTabComponents()
-            if (allComponents.isEmpty()) return@launchOnEdt
-
-            isBulkClosingTabs = true
-            try {
-                for (component in allComponents) {
-                    disposeTabComponent(component)
-                    view.removeTab(component)
-                }
-                tabCounter = 1
-                addNewTabInternal(index = 0, shouldRequestFocus = false)
-            } finally {
-                isBulkClosingTabs = false
-            }
-            onLastJsonTabClosedListener?.invoke()
+            if (!canDiscardTabs(targets)) return@launchOnEdt
+            removeTabs(targets)
+            if (view.tabCount == 0) resetAfterLastTabClosed()
         }
+    }
+
+    private fun isOpen(component: Component): Boolean = component in tabContexts && view.indexOfComponent(component) >= 0
+
+    private fun canDiscardTabs(targets: List<Component>): Boolean {
+        if (targets.isEmpty() || targets.any { !isOpen(it) }) return false
+        val hasEdits = targets.any { component ->
+            val tab = tabContexts.getValue(component)
+            val initial = tab.initialFileText ?: return@any false
+            val current = tab.queryPresenter.filteredSourceOrNull() ?: tab.editor.editor.document.immutableCharSequence
+            tab.queryPresenter.hasEditedFilterResult() || !StringUtil.equals(initial, current)
+        }
+        if (!hasEdits) return true
+
+        // Modal dialogs can pump events. Never apply approval to a changed document or a replacement tab.
+        val stamps = targets.associateWith { tabContexts.getValue(it).editor.editor.document.modificationStamp }
+        if (!view.confirmDiscardFileCopies() || project.isDisposed) return false
+        return stamps.all { (component, stamp) ->
+            isOpen(component) && tabContexts.getValue(component).editor.editor.document.modificationStamp == stamp
+        }
+    }
+
+    private fun removeTabs(targets: List<Component>) {
+        isBulkClosingTabs = true
+        try {
+            for (component in targets) {
+                disposeTabComponent(component)
+                view.removeTab(component)
+            }
+        } finally {
+            isBulkClosingTabs = false
+        }
+    }
+
+    private fun resetAfterLastTabClosed() {
+        tabCounter = 1
+        addNewTabInternal(index = 0, shouldRequestFocus = false)
+        onLastJsonTabClosedListener?.invoke()
     }
 
     fun renameTab(tabContentComponent: Component, newTitle: String) {
@@ -190,7 +221,10 @@ class JsonTabsPresenter(
         if (view.indexOfComponent(tabContentComponent) == -1) return
 
         view.setTabTitle(tabContentComponent, trimmedTitle)
-        tabContexts[tabContentComponent]?.panel?.name = trimmedTitle
+        tabContexts[tabContentComponent]?.apply {
+            panel.name = trimmedTitle
+            hasAutomaticTitle = false
+        }
     }
 
     fun duplicateTab(sourceComponent: Component) {
@@ -200,22 +234,28 @@ class JsonTabsPresenter(
             if (sourceIndex == -1) return@launchOnEdt
 
             val sourceTitle = view.getTabTitle(sourceComponent).orEmpty()
-            val duplicateTitle = buildDuplicateTitle(sourceTitle)
+            val duplicateTitle = if (sourceContext.hasAutomaticTitle) null else buildDuplicateTitle(sourceTitle)
             addNewTabInternal(
                 index = sourceIndex + 1,
                 content = sourceContext.editor.getText(),
-                fileExtension = tabFileExtensions[sourceComponent],
+                fileExtension = sourceContext.fileExtension,
                 customTitle = duplicateTitle,
                 shouldRequestFocus = true,
             )
         }
     }
 
+    private fun nextAutomaticTitle(): String {
+        val existingTitles = tabContexts.values.map { it.panel.name }.toSet()
+        var candidate: String
+        do {
+            candidate = "$TAB_TITLE_PREFIX${tabCounter++}"
+        } while (candidate in existingTitles)
+        return candidate
+    }
+
     private fun buildDuplicateTitle(sourceTitle: String): String {
-        if (sourceTitle.isBlank() || sourceTitle.startsWith(TAB_TITLE_PREFIX)) {
-            return "$TAB_TITLE_PREFIX${tabCounter++}"
-        }
-        val existingTitles = view.getAllTabComponents().mapNotNull { view.getTabTitle(it) }.toSet()
+        val existingTitles = tabContexts.values.map { it.panel.name }.toSet()
         var copyNumber = 2
         var candidate = "$sourceTitle ($copyNumber)"
         while (candidate in existingTitles) {
@@ -251,19 +291,18 @@ class JsonTabsPresenter(
         }
 
         val component = view.getComponentAt(index) ?: return false
-        val isLastJsonTab = getJsonTabCount() <= 1
-        val nextSelectedIndex = if (index > 0) index - 1 else 0
-
+        if (!canDiscardTabs(listOf(component))) return false
+        val selected = view.selectedComponent
+        val currentIndex = view.indexOfComponent(component)
         disposeTabComponent(component)
-        view.removeTab(index)
+        view.removeTab(component)
 
-        if (isLastJsonTab) {
-            tabCounter = 1
-            addNewTabInternal(index = 0, shouldRequestFocus = false)
-            onLastJsonTabClosedListener?.invoke()
-        } else if (view.tabCount > 0) {
-            val resolvedIndex = if (nextSelectedIndex < view.tabCount) nextSelectedIndex else view.tabCount - 1
-            view.selectedIndex = resolvedIndex
+        if (view.tabCount == 0) {
+            resetAfterLastTabClosed()
+        } else if (selected != null && selected !== component && isOpen(selected)) {
+            if (view.selectedComponent !== selected) view.selectedIndex = view.indexOfComponent(selected)
+        } else {
+            view.selectedIndex = (currentIndex - 1).coerceIn(0, view.tabCount - 1)
             getCurrentEditor()?.let(::requestFocusOnEditor)
         }
 
@@ -281,7 +320,6 @@ class JsonTabsPresenter(
 
     private fun disposeTabComponent(component: Component?) {
         if (component == null) return
-        tabFileExtensions.remove(component)
         tabContexts.remove(component)?.let { Disposer.dispose(it.disposable) }
     }
 
@@ -295,6 +333,8 @@ class JsonTabsPresenter(
         }
         return count
     }
+
+    fun getCurrentFileExtension(): String? = view.selectedComponent?.let { tabContexts[it]?.fileExtension }
 
     fun getCurrentEditor(): JsonEditorView? {
         val currentSelectedComponent = view.selectedComponent

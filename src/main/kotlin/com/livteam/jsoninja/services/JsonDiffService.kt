@@ -19,18 +19,21 @@ import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.command.undo.BasicUndoableAction
+import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.fileTypes.UnknownFileType
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
-import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.vfs.VirtualFile
 import com.livteam.jsoninja.LocalizationBundle
 import com.livteam.jsoninja.actions.RenameJsonDiffTitlesAction
 import com.livteam.jsoninja.actions.RestoreJsonDiffSortAction
@@ -47,14 +50,17 @@ import com.livteam.jsoninja.model.JsonDiffAlignmentStatus
 import com.livteam.jsoninja.model.JsonDiffDisplayMode
 import com.livteam.jsoninja.model.JsonDiffSortMode
 import com.livteam.jsoninja.model.JsonFormatState
+import com.livteam.jsoninja.settings.JsoninjaSettingsState
 import com.livteam.jsoninja.ui.diff.JsonDiffTitlesDialog
 import com.livteam.jsoninja.ui.diff.JsonDiffVirtualFile
 import com.livteam.jsoninja.ui.diff.JsonDiffWindowDialog
 import com.livteam.jsoninja.ui.dialog.LargeFileWarningDialog
+import com.livteam.jsoninja.utils.utf8SizeBytes
 import java.awt.Component
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 
 @Service(Service.Level.PROJECT)
@@ -85,43 +91,82 @@ class JsonDiffService(private val project: Project) : Disposable {
 
     private var activeDiffContext: ActiveDiffContext? = null
 
+    private var openSequence = 0L
+    private var openJob: Job? = null
+
+    private fun cancelPendingOpen() {
+        openSequence++
+        openJob?.cancel()
+        openJob = null
+    }
+
     fun openDiff(
         displayMode: JsonDiffDisplayMode,
         currentJson: String?,
-        defaultSortKeys: Boolean
+        defaultSortKeys: Boolean,
+        isSourceCurrent: () -> Boolean = { true },
+        onInvalidJson: (() -> Unit)? = null
     ) {
+        if (project.isDisposed) return
+        cancelPendingOpen()
+        activeDiffContext?.let { releaseIfClosed(it) }
+        val context = activeDiffContext
+        if (context != null && currentJson.isNullOrBlank() && onInvalidJson == null) {
+            openCurrentHost(context)
+            return
+        }
+
+        val sequence = openSequence
+        val session = context?.session
+        val generation = session?.currentGeneration
+        val leftStamp = session?.leftDocument?.modificationStamp
+        val rightStamp = session?.rightDocument?.modificationStamp
         val leftJson = currentJson ?: "{}"
-        val existingContext = activeDiffContext
-        val hasExistingOpenHost = existingContext != null && hasOpenHost(existingContext)
-        val sortKeys = if (hasExistingOpenHost) usesSortedInput(existingContext.session) else defaultSortKeys
+        val sortKeys = if (session != null) usesSortedInput(session) else defaultSortKeys
+        fun isCurrent(): Boolean = !project.isDisposed && sequence == openSequence &&
+            activeDiffContext === context && isSourceCurrent() &&
+            (context == null || (hasOpenHost(context) && !context.session.isClosed &&
+                context.session.currentGeneration == generation &&
+                context.session.leftDocument.modificationStamp == leftStamp &&
+                context.session.rightDocument.modificationStamp == rightStamp))
 
-        coroutineScopeService.launch {
-            try {
-                val leftDiffText = withContext(Dispatchers.Default) {
-                    prepareDiffText(leftJson, sortKeys)
-                }
-                val rightDiffText = if (hasExistingOpenHost) {
-                    null
+        openJob = coroutineScopeService.launch {
+            val size = utf8SizeBytes(leftJson)
+            val confirmed = withContext(Dispatchers.EDT) {
+                isCurrent() && LargeFileWarningDialog.showWarningIfNeeded(project, size) && isCurrent()
+            }
+            if (!confirmed) return@launch
+            if (onInvalidJson != null && !formatterService.isValidJson(leftJson)) {
+                withContext(Dispatchers.EDT) { if (isCurrent()) onInvalidJson() }
+                return@launch
+            }
+
+            val rightJson = if (session != null && sortKeys) readAction { session.rightDocument.text } else "{}"
+            val (leftText, rightText) = withContext(Dispatchers.Default) {
+                if (sortKeys && (alignmentService.hasDuplicateKeys(leftJson) || alignmentService.hasDuplicateKeys(rightJson))) {
+                    leftJson to rightJson
                 } else {
-                    withContext(Dispatchers.Default) {
-                        prepareDiffText("{}", defaultSortKeys)
-                    }
+                    val preparedLeft = formatterService.formatJson(leftJson, JsonFormatState.PRETTIFY, sortKeys)
+                    val preparedRight = if (session == null) prepareDiffText(rightJson, sortKeys) else rightJson
+                    preparedLeft to preparedRight
                 }
-
-                withContext(Dispatchers.EDT) {
-                    if (project.isDisposed) return@withContext
-                    val diffContext = getOrCreateContext(leftDiffText, rightDiffText, displayMode, defaultSortKeys)
-                    val currentDisplayMode = getCurrentDisplayMode(diffContext)
-
-                    if (currentDisplayMode != displayMode) {
-                        closeOpenHosts(diffContext)
-                        diffContext.displayMode = displayMode
+            }
+            withContext(Dispatchers.EDT) {
+                if (!isCurrent()) return@withContext
+                val target = if (context == null) {
+                    val newSession = JsonDiffSession(
+                        createDiffDocument(leftText), createDiffDocument(rightText), defaultSortKeys, isPreparedInput = true
+                    )
+                    ActiveDiffContext(displayMode, newSession).also { activeDiffContext = it }
+                } else {
+                    replaceLeftInput(context.session, leftText)
+                    if (getCurrentDisplayMode(context) != displayMode) {
+                        closeOpenHosts(context)
+                        context.displayMode = displayMode
                     }
-
-                    openCurrentHost(diffContext)
+                    context
                 }
-            } catch (cancellationException: CancellationException) {
-                throw cancellationException
+                openCurrentHost(target)
             }
         }
     }
@@ -153,8 +198,9 @@ class JsonDiffService(private val project: Project) : Disposable {
         title: String? = null,
         semantic: Boolean = false
     ): SimpleDiffRequest {
-        val leftFinal = prepareDiffText(leftJson, semantic)
-        val rightFinal = prepareDiffText(rightJson, semantic)
+        val preservePair = semantic && (alignmentService.hasDuplicateKeys(leftJson) || alignmentService.hasDuplicateKeys(rightJson))
+        val leftFinal = if (preservePair) leftJson else prepareDiffText(leftJson, semantic)
+        val rightFinal = if (preservePair) rightJson else prepareDiffText(rightJson, semantic)
 
         return createDiffRequest(
             leftDocument = createDiffDocument(leftFinal),
@@ -243,25 +289,41 @@ class JsonDiffService(private val project: Project) : Disposable {
     fun swapSides(session: JsonDiffSession, isHostActive: () -> Boolean) {
         if (project.isDisposed || session.isClosed || !isHostActive()) return
 
-        val leftText = session.leftDocument.text
-        val rightText = session.rightDocument.text
         session.invalidatePendingWork()
         session.clearRestoreSnapshot()
 
-        if (leftText != rightText) {
-            WriteCommandAction.runWriteCommandAction(
-                project,
-                LocalizationBundle.message("action.diff.swap.sides"),
-                null,
-                {
-                    setGuardedText(session.leftDocument, rightText)
-                    setGuardedText(session.rightDocument, leftText)
-                }
-            )
-        }
+        WriteCommandAction.runWriteCommandAction(project, LocalizationBundle.message("action.diff.swap.sides"), null, {
+            val leftText = session.leftDocument.text
+            val originalOrder = session.originalArrayOrder()
+            val newLeftText = originalOrder ?: session.rightDocument.text
+            // Undo는 역순으로 실행되므로 문서 복원 후의 stamp에 원래 배열 순서를 다시 연결한다.
+            UndoManager.getInstance(project).undoableActionPerformed(SwapSidesAction(session, originalOrder))
+            if (leftText != newLeftText) setGuardedText(session.leftDocument, newLeftText)
+            if (!session.rightDocument.charsSequence.contentEquals(leftText)) setGuardedText(session.rightDocument, leftText)
+            session.rememberArrayOrder(null)
+            session.swapTitles()
+            session.swapValidationStates()
+        })
+        refreshValidationStatesAsync(session, isHostActive)
+    }
 
-        session.swapTitles()
-        session.swapValidationStates()
+    private class SwapSidesAction(
+        session: JsonDiffSession,
+        private val originalOrder: String?
+    ) : BasicUndoableAction(session.leftDocument, session.rightDocument) {
+        private val target = WeakReference(session)
+
+        override fun undo() = swapState(originalOrder)
+
+        override fun redo() = swapState(null)
+
+        private fun swapState(order: String?) {
+            val session = target.get()?.takeUnless { it.isClosed } ?: return
+            session.invalidatePendingWork()
+            session.rememberArrayOrder(order.takeIf { session.shouldIgnoreArrayOrder })
+            session.swapTitles()
+            session.swapValidationStates()
+        }
     }
 
     fun getDisplayMode(session: JsonDiffSession): JsonDiffDisplayMode? {
@@ -284,6 +346,8 @@ class JsonDiffService(private val project: Project) : Disposable {
             JsonDiffDisplayMode.WINDOW -> JsonDiffDisplayMode.EDITOR_TAB
         }
 
+        cancelPendingOpen()
+        session.invalidatePendingWork()
         closeOpenHosts(context)
         context.displayMode = nextMode
         openCurrentHost(context)
@@ -306,8 +370,7 @@ class JsonDiffService(private val project: Project) : Disposable {
         isHostActive: () -> Boolean,
         onUnavailable: (Side?) -> Unit
     ) {
-        session.changeSortMode(sortMode)
-        startManualSort(session, isHostActive, onUnavailable)
+        startManualSort(session, isHostActive, onUnavailable) { session.changeSortMode(sortMode) }
     }
 
     /**
@@ -319,9 +382,10 @@ class JsonDiffService(private val project: Project) : Disposable {
         isHostActive: () -> Boolean,
         onUnavailable: (Side?) -> Unit
     ) {
-        session.changeAutoSort(isEnabled)
         if (isEnabled) {
-            startManualSort(session, isHostActive, onUnavailable)
+            startManualSort(session, isHostActive, onUnavailable) { session.changeAutoSort(true) }
+        } else if (!project.isDisposed && !session.isClosed && isHostActive()) {
+            session.changeAutoSort(false)
         }
     }
 
@@ -331,10 +395,21 @@ class JsonDiffService(private val project: Project) : Disposable {
         isHostActive: () -> Boolean,
         onUnavailable: (Side?) -> Unit
     ) {
-        session.changeIgnoreArrayOrder(isEnabled)
         if (isEnabled) {
-            startManualSort(session, isHostActive, onUnavailable)
+            startManualSort(session, isHostActive, onUnavailable) { session.changeIgnoreArrayOrder(true) }
+            return
         }
+        if (project.isDisposed || session.isClosed || !isHostActive()) return
+        session.changeIgnoreArrayOrder(false)
+        val originalOrder = session.originalArrayOrder()
+        if (originalOrder != null) {
+            WriteCommandAction.runWriteCommandAction(project, LocalizationBundle.message("action.diff.ignore.array.order"), null, {
+                if (session.originalArrayOrder() != null) setGuardedText(session.rightDocument, originalOrder)
+            })
+            session.clearRestoreSnapshot()
+            refreshValidationStatesAsync(session, isHostActive)
+        }
+        session.rememberArrayOrder(null)
     }
 
     fun canRestoreSort(session: JsonDiffSession): Boolean {
@@ -359,6 +434,7 @@ class JsonDiffService(private val project: Project) : Disposable {
             }
             if (!session.rightDocument.charsSequence.contentEquals(snapshot.rightText)) {
                 setGuardedText(session.rightDocument, snapshot.rightText)
+                session.rememberArrayOrder(null)
             }
             isRestored = true
         })
@@ -386,7 +462,8 @@ class JsonDiffService(private val project: Project) : Disposable {
         session: JsonDiffSession,
         changedSides: Set<Side>,
         validationSides: Set<Side>,
-        isHostActive: () -> Boolean
+        isHostActive: () -> Boolean,
+        onApplied: () -> Unit = {}
     ) {
         if (changedSides.isEmpty() && validationSides.isEmpty()) return
 
@@ -396,10 +473,11 @@ class JsonDiffService(private val project: Project) : Disposable {
         val options = session.alignmentOptions
         val capture = readAction { capturePair(session) }
 
+        var originalArrayOrder: String? = null
         val computed = try {
             withContext(Dispatchers.Default) {
                 val formattedPair = if (changedSides.isNotEmpty()) {
-                    formatAutomaticPair(capture, changedSides, shouldAutoSort, options)
+                    formatAutomaticPair(capture, changedSides, shouldAutoSort, options) { originalArrayOrder = it }
                 } else {
                     Pair(capture.leftText, capture.rightText)
                 }
@@ -428,28 +506,39 @@ class JsonDiffService(private val project: Project) : Disposable {
         withContext(Dispatchers.EDT) {
             if (!canApply(session, generation, capture, isHostActive)) return@withContext
             if (changedSides.isNotEmpty()) {
-                applyPair(session, capture, formattedPair.first, formattedPair.second, null)
+                applyPair(session, capture, formattedPair.first, formattedPair.second, null, originalArrayOrder)
             }
             leftValidation?.let { session.updateValidationState(Side.LEFT, it.isValid, it.errorMessage) }
             rightValidation?.let { session.updateValidationState(Side.RIGHT, it.isValid, it.errorMessage) }
+            onApplied()
         }
     }
 
     private fun startManualSort(
         session: JsonDiffSession,
         isHostActive: () -> Boolean,
-        onUnavailable: (Side?) -> Unit
+        onUnavailable: (Side?) -> Unit,
+        changeOptions: () -> Unit = { session.invalidatePendingWork() }
     ) {
         if (project.isDisposed || session.isClosed || !isHostActive()) return
+        val requestGeneration = session.currentGeneration
+        val leftStamp = session.leftDocument.modificationStamp
+        val rightStamp = session.rightDocument.modificationStamp
         if (!confirmLargeInput(session)) return
+        if (project.isDisposed || !session.isCurrent(requestGeneration) || !isHostActive() ||
+            leftStamp != session.leftDocument.modificationStamp || rightStamp != session.rightDocument.modificationStamp
+        ) return
 
-        val generation = session.invalidatePendingWork()
+        changeOptions()
+        val generation = session.currentGeneration
         val options = session.alignmentOptions
 
-        coroutineScopeService.launch {
+        session.manualSortJob = coroutineScopeService.launch {
             val capture = readAction { capturePair(session) }
+            if (!session.isCurrent(generation) || capture.leftStamp != leftStamp || capture.rightStamp != rightStamp) return@launch
+            var originalArrayOrder: String? = null
             val (result, leftValidation, rightValidation) = withContext(Dispatchers.Default) {
-                val alignResult = alignmentService.align(capture.leftText, capture.rightText, options)
+                val alignResult = alignmentService.align(capture.leftText, capture.rightText, options) { originalArrayOrder = it }
                 val leftState = validateSideJson(alignResult.leftText)
                 val rightState = validateSideJson(alignResult.rightText)
                 Triple(alignResult, leftState, rightState)
@@ -473,7 +562,8 @@ class JsonDiffService(private val project: Project) : Disposable {
                             capture = capture,
                             leftText = result.leftText,
                             rightText = result.rightText,
-                            commandName = LocalizationBundle.message("action.diff.sort.keys.once")
+                            commandName = LocalizationBundle.message("action.diff.sort.keys.once"),
+                            originalArrayOrder = originalArrayOrder
                         )
                         if (isApplied) {
                             session.replaceRestoreSnapshot(
@@ -492,16 +582,19 @@ class JsonDiffService(private val project: Project) : Disposable {
     }
 
     private fun refreshValidationStatesAsync(session: JsonDiffSession, isHostActive: () -> Boolean) {
-        val generation = session.currentGeneration
         coroutineScopeService.launch {
             val capture = readAction { capturePair(session) }
             val (leftValidation, rightValidation) = withContext(Dispatchers.Default) {
                 validateSideJson(capture.leftText) to validateSideJson(capture.rightText)
             }
             withContext(Dispatchers.EDT) {
-                if (!canApply(session, generation, capture, isHostActive)) return@withContext
-                session.updateValidationState(Side.LEFT, leftValidation.isValid, leftValidation.errorMessage)
-                session.updateValidationState(Side.RIGHT, rightValidation.isValid, rightValidation.errorMessage)
+                if (project.isDisposed || !isHostActive() || session.isClosed) return@withContext
+                if (session.leftDocument.modificationStamp == capture.leftStamp) {
+                    session.updateValidationState(Side.LEFT, leftValidation.isValid, leftValidation.errorMessage)
+                }
+                if (session.rightDocument.modificationStamp == capture.rightStamp) {
+                    session.updateValidationState(Side.RIGHT, rightValidation.isValid, rightValidation.errorMessage)
+                }
             }
         }
     }
@@ -603,39 +696,34 @@ class JsonDiffService(private val project: Project) : Disposable {
         capture: DiffPairCapture,
         changedSides: Set<Side>,
         shouldAutoSort: Boolean,
-        options: JsonDiffAlignmentOptions
+        options: JsonDiffAlignmentOptions,
+        onArrayReordered: (String) -> Unit
     ): Pair<String, String> {
         val isLeftChanged = Side.LEFT in changedSides
         val isRightChanged = Side.RIGHT in changedSides
         val usesIndependentFormatting = !shouldAutoSort ||
             (options.sortMode == JsonDiffSortMode.KEY_ASCENDING && !options.shouldIgnoreArrayOrder)
 
-        fun formatChangedSides(leftText: String, sortKeys: Boolean): Pair<String, String> {
+        fun formatChangedSides(sortKeys: Boolean): Pair<String, String> {
+            if (shouldAutoSort && (alignmentService.hasDuplicateKeys(capture.leftText) ||
+                    alignmentService.hasDuplicateKeys(capture.rightText))
+            ) return capture.leftText to capture.rightText
             return Pair(
-                if (isLeftChanged) formatSide(leftText, sortKeys) else leftText,
+                if (isLeftChanged) formatSide(capture.leftText, sortKeys) else capture.leftText,
                 if (isRightChanged) formatSide(capture.rightText, sortKeys) else capture.rightText
             )
         }
 
-        if (usesIndependentFormatting) {
-            return formatChangedSides(capture.leftText, shouldAutoSort)
-        }
+        if (usesIndependentFormatting) return formatChangedSides(shouldAutoSort)
 
-        if (options.sortMode == JsonDiffSortMode.LEFT_ORDER) {
-            // 기준 문서는 사전순으로 바꾸지 않고 일반 포맷팅만 적용한다.
-            val leftText = if (isLeftChanged) formatSide(capture.leftText, false) else capture.leftText
-            val result = alignmentService.align(leftText, capture.rightText, options)
-            if (result.status == JsonDiffAlignmentStatus.INVALID_INPUT) {
-                return Pair(leftText, if (isRightChanged) formatSide(capture.rightText, false) else capture.rightText)
-            }
-            return Pair(leftText, result.rightText)
-        }
-
-        val result = alignmentService.align(capture.leftText, capture.rightText, options)
+        val result = alignmentService.align(capture.leftText, capture.rightText, options, onArrayReordered)
         if (result.status == JsonDiffAlignmentStatus.INVALID_INPUT) {
-            return formatChangedSides(capture.leftText, true)
+            return formatChangedSides(options.sortMode == JsonDiffSortMode.KEY_ASCENDING)
         }
-        return Pair(result.leftText, result.rightText)
+        val leftText = if (isLeftChanged && options.sortMode == JsonDiffSortMode.LEFT_ORDER) {
+            formatSide(capture.leftText, false)
+        } else result.leftText
+        return leftText to result.rightText
     }
 
     private fun formatSide(text: String, sortKeys: Boolean): String {
@@ -689,7 +777,8 @@ class JsonDiffService(private val project: Project) : Disposable {
         capture: DiffPairCapture,
         leftText: String,
         rightText: String,
-        commandName: String?
+        commandName: String?,
+        originalArrayOrder: String?
     ): Boolean {
         val leftChange = leftText.takeIf { it != capture.leftText }
         val rightChange = rightText.takeIf { it != capture.rightText }
@@ -700,7 +789,11 @@ class JsonDiffService(private val project: Project) : Disposable {
             if (!isCapturedPairCurrent(session, capture)) return@runWriteCommandAction
 
             leftChange?.let { setGuardedText(session.leftDocument, it) }
-            rightChange?.let { setGuardedText(session.rightDocument, it) }
+            if (rightChange != null) {
+                val baseline = session.originalArrayOrder() ?: originalArrayOrder
+                setGuardedText(session.rightDocument, rightChange)
+                session.rememberArrayOrder(baseline)
+            }
             isApplied = true
         })
         return isApplied
@@ -715,47 +808,36 @@ class JsonDiffService(private val project: Project) : Disposable {
         }
     }
 
-    private fun confirmLargeInput(session: JsonDiffSession): Boolean {
-        val largestTextLength = maxOf(session.leftDocument.textLength, session.rightDocument.textLength)
-        return LargeFileWarningDialog.showWarningIfNeeded(project, largestTextLength.toLong())
+    internal fun confirmLargeInput(session: JsonDiffSession): Boolean {
+        val settings = JsoninjaSettingsState.getInstance(project)
+        val maxLength = maxOf(session.leftDocument.textLength, session.rightDocument.textLength)
+        if (!settings.showLargeFileWarning || maxLength * 3L < settings.largeFileThresholdMB * 1024L * 1024) return true
+        val largestSize = maxOf(
+            utf8SizeBytes(session.leftDocument.immutableCharSequence),
+            utf8SizeBytes(session.rightDocument.immutableCharSequence)
+        )
+        return LargeFileWarningDialog.showWarningIfNeeded(project, largestSize)
     }
 
     private fun usesSortedInput(session: JsonDiffSession): Boolean {
         return session.shouldAutoSort && session.sortMode == JsonDiffSortMode.KEY_ASCENDING
     }
 
-    private fun getOrCreateContext(
-        preparedLeftJson: String,
-        preparedRightJson: String?,
-        displayMode: JsonDiffDisplayMode,
-        defaultSortKeys: Boolean
-    ): ActiveDiffContext {
-        val existingContext = activeDiffContext
-
-        if (existingContext != null && hasOpenHost(existingContext)) {
-            replaceLeftInput(existingContext.session, preparedLeftJson)
-            return existingContext
-        }
-
-        existingContext?.session?.close()
-        val session = JsonDiffSession(
-            leftDocument = createDiffDocument(preparedLeftJson),
-            rightDocument = createDiffDocument(preparedRightJson ?: "{}"),
-            shouldAutoSort = defaultSortKeys
-        )
-        return ActiveDiffContext(
-            displayMode = displayMode,
-            session = session
-        ).also { activeDiffContext = it }
-    }
-
-    /**
-     * 열린 비교의 왼쪽 입력만 교체합니다. 오른쪽 기준과 세션 선택은 유지하고 이전 입력 쌍의 복원 스냅샷은 버립니다.
-     */
     private fun replaceLeftInput(session: JsonDiffSession, preparedLeftJson: String) {
+        if (session.leftDocument.immutableCharSequence.contentEquals(preparedLeftJson)) return
         session.invalidatePendingWork()
         session.clearRestoreSnapshot()
-        replaceDocumentText(session.leftDocument, preparedLeftJson)
+        WriteCommandAction.runWriteCommandAction(project) {
+            setGuardedText(session.leftDocument, preparedLeftJson)
+        }
+        refreshValidationStatesAsync(session) { activeDiffContext?.session === session }
+    }
+
+    private fun releaseIfClosed(context: ActiveDiffContext) {
+        if (activeDiffContext !== context || hasOpenHost(context)) return
+        cancelPendingOpen()
+        activeDiffContext = null
+        context.session.close()
     }
 
     private fun hasOpenHost(diffContext: ActiveDiffContext): Boolean {
@@ -795,14 +877,28 @@ class JsonDiffService(private val project: Project) : Disposable {
     }
 
     private fun closeOpenHosts(diffContext: ActiveDiffContext) {
-        if (isEditorTabOpen(diffContext)) {
-            diffContext.editorTabFile?.let { FileEditorManager.getInstance(project).closeFile(it) }
-        }
-
+        // Detach before closing: synchronous or delayed close callbacks belong to the old host.
+        val file = diffContext.editorTabFile
         val windowDialog = diffContext.windowDialog
+        diffContext.editorTabFile = null
+        diffContext.windowDialog = null
+        if (file != null) FileEditorManager.getInstance(project).closeFile(file)
         if (windowDialog != null && !windowDialog.isDisposed) {
             windowDialog.close(DialogWrapper.CANCEL_EXIT_CODE)
         }
+    }
+
+    private val tabFilesManager by lazy {
+        project.messageBus.connect(this).subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
+            override fun fileClosed(source: FileEditorManager, file: VirtualFile) {
+                val context = activeDiffContext ?: return
+                if (file === context.editorTabFile && !project.isDisposed && !source.isFileOpen(file)) {
+                    context.editorTabFile = null
+                    releaseIfClosed(context)
+                }
+            }
+        })
+        DiffEditorTabFilesManager.getInstance(project)
     }
 
     private fun openEditorTab(diffContext: ActiveDiffContext) {
@@ -812,7 +908,7 @@ class JsonDiffService(private val project: Project) : Disposable {
             session = diffContext.session
         ).also { diffContext.editorTabFile = it }
 
-        DiffEditorTabFilesManager.getInstance(project).showDiffFile(diffFile, true)
+        tabFilesManager.showDiffFile(diffFile, true)
     }
 
     private fun openWindowDialog(diffContext: ActiveDiffContext) {
@@ -825,9 +921,10 @@ class JsonDiffService(private val project: Project) : Disposable {
         val dialog = JsonDiffWindowDialog(
             project = project,
             diffRequest = createDiffRequest(diffContext.session),
-            onClosed = {
-                if (activeDiffContext === diffContext) {
+            onClosed = { closedDialog ->
+                if (diffContext.windowDialog === closedDialog) {
                     diffContext.windowDialog = null
+                    releaseIfClosed(diffContext)
                 }
             }
         )
@@ -838,14 +935,6 @@ class JsonDiffService(private val project: Project) : Disposable {
 
     private fun createDiffDocument(initialText: String): Document {
         return EditorFactory.getInstance().createDocument(initialText)
-    }
-
-    private fun replaceDocumentText(document: Document, newText: String) {
-        if (StringUtil.equals(document.immutableCharSequence, newText)) return
-
-        WriteCommandAction.runWriteCommandAction(project) {
-            document.setText(newText)
-        }
     }
 
     private fun prepareDiffText(json: String, semantic: Boolean): String {
@@ -860,6 +949,7 @@ class JsonDiffService(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
+        cancelPendingOpen()
         val context = activeDiffContext ?: return
         activeDiffContext = null
         context.session.close()

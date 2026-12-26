@@ -6,6 +6,8 @@ import com.livteam.jsoninja.services.typeConversion.JsonToTypeLiteralSupport
 import com.livteam.jsoninja.services.typeConversion.languages.TypeLanguageRenderer
 
 internal class JsDocTypeRenderer : TypeLanguageRenderer {
+    private val fieldIdentifier = Regex("[A-Za-z_$][A-Za-z0-9_$]*")
+
     override fun formatWarning(message: String) = "// Warning: ${message.replace('\n', ' ').replace('\r', ' ').replace('\u2028', ' ').replace('\u2029', ' ')}"
     override fun collectWarnings(declarations: List<TypeDeclaration>, options: JsonToTypeConversionOptions): List<TypeConversionWarning> {
         val warnings = linkedSetOf<String>()
@@ -45,6 +47,6 @@ internal class JsDocTypeRenderer : TypeLanguageRenderer {
             else -> "number"
         }
     }
-    private fun propertyName(name: String): String = if (name.matches(Regex("[A-Za-z_$][A-Za-z0-9_$]*"))) name else
+    private fun propertyName(name: String): String = if (name.matches(fieldIdentifier)) name else
         JsonToTypeLiteralSupport.quote(name, JsDocTypePolicy).replace("*/", "*\\u002f").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 }

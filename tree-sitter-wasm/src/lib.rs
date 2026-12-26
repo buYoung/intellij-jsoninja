@@ -95,14 +95,15 @@ pub extern "C" fn analyze_source(
     source_len: i32,
 ) -> i64 {
     execute_i64(|| {
-        let source_code = memory::read_utf8_string(source_ptr, source_len)?;
         let language = language::SupportedLanguage::from_id(language_id).ok_or_else(|| {
             WasmRuntimeError::new(
                 WasmErrorCode::InvalidLanguage,
                 format!("Unsupported language id: {language_id}"),
             )
         })?;
-        let analysis_output = analyzer::analyze_source(language, &source_code)?;
+        let analysis_output = memory::with_utf8_str(source_ptr, source_len, |source| {
+            analyzer::analyze_source(language, source)
+        })?;
         memory::write_json(&analysis_output)
     })
 }

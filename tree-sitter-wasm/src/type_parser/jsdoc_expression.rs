@@ -12,6 +12,10 @@ fn parse_inner(raw: &str, location: &Span, diagnostics: &mut Vec<Diagnostic>, ow
         diagnostics.push(Diagnostic::error("jsdoc.type.malformed", "Unbalanced JSDoc type expression.", Some(location.clone()), owner));
         return TypeReference::Unknown { raw_text: raw.into(), span: location.clone() };
     };
+    if parts.iter().any(|part| part.is_empty()) {
+        diagnostics.push(Diagnostic::error("jsdoc.type.malformed", "Missing JSDoc type expression.", Some(location.clone()), owner));
+        return TypeReference::Unknown { raw_text: raw.into(), span: location.clone() };
+    }
     if parts.len() > 1 {
         let is_nullable = parts.iter().any(|p| matches!(p.trim(), "null" | "undefined"));
         let members = parts.iter().filter(|p| !matches!(p.trim(), "null" | "undefined")).map(|p| parse_inner(p, location, diagnostics, owner, depth+1)).collect::<Vec<_>>();
@@ -42,7 +46,7 @@ fn parse_inner(raw: &str, location: &Span, diagnostics: &mut Vec<Diagnostic>, ow
             for item in split_balanced(record, ',').unwrap_or_default().into_iter().filter(|p| !p.trim().is_empty()) {
                 let pair = split_balanced(item, ':').unwrap_or_default();
                 let Some(key) = pair.first() else { continue; };
-                let optional = key.trim().ends_with('?');
+                let optional = key.trim().ends_with('?') || pair.get(1).is_some_and(|ty| ty.ends_with('='));
                 let raw_key = key.trim().trim_end_matches('?');
                 let Some(name) = property_key(raw_key) else { return unknown(raw, location, diagnostics, owner, "jsdoc.record.key", "Unsupported record key."); };
                 let reference = if pair.len() == 2 { parse_inner(pair[1], location, diagnostics, owner, depth+1) } else { unknown(item, location, diagnostics, owner, "jsdoc.record.type", "Record field type is missing or unsupported.") };
@@ -75,8 +79,8 @@ fn unknown(raw: &str, location: &Span, diagnostics: &mut Vec<Diagnostic>, owner:
     TypeReference::Unknown { raw_text: raw.into(), span: location.clone() }
 }
 pub(crate) fn is_name(raw: &str) -> bool {
-    let mut chars = raw.chars();
-    chars.next().is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$')) && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '#' | '~'))
+    raw.chars().next().is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'))
+        && raw.split(['.', '#', '~']).all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$')))
 }
 pub(crate) fn property_key(raw: &str) -> Option<String> {
     if raw.starts_with('"') { return serde_json::from_str(raw).ok(); }
@@ -116,4 +120,28 @@ pub(crate) fn take_group(raw: &str, open: char, close: char) -> Option<(&str, &s
         if c == close { depth -= 1; if depth == 0 { return Some((&raw[open.len_utf8()..index], &raw[index + close.len_utf8()..])); } }
     }
     None
+}
+
+#[cfg(all(test, feature = "language-grammars"))]
+#[test]
+fn jsdoc_missing_type_terms_are_errors_and_record_defaults_are_optional() {
+    use crate::analyzer::analyze_source;
+    use crate::diagnostics::DiagnosticSeverity;
+    use crate::language::SupportedLanguage;
+
+    for source in [
+        "/** @typedef {string|} Root */",
+        "/** @typedef {Array<>} Root */",
+        "/** @typedef {Object} Bad..Name */",
+    ] {
+        let result = analyze_source(SupportedLanguage::JsDoc, source).unwrap();
+        assert!(result.diagnostics.iter().any(|d| d.severity == DiagnosticSeverity::Error), "{result:?}");
+    }
+    let source = r#"/** @typedef {{name: string=, "a|b": number}} Root */"#;
+    let result = analyze_source(SupportedLanguage::JsDoc, source).unwrap();
+    assert!(result.diagnostics.is_empty(), "{result:?}");
+    let fields = &result.declarations[0].fields;
+    assert!(fields[0].optional);
+    assert!(!fields[1].optional);
+    assert_eq!(fields[1].source_name, "a|b");
 }

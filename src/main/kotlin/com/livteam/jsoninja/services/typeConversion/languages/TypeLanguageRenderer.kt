@@ -10,10 +10,13 @@ internal interface TypeLanguageRenderer {
     fun renderDeclaration(declaration: TypeDeclaration, options: JsonToTypeConversionOptions): String
     fun formatWarning(message: String): String
 
+    fun renderDeclarations(declarations: List<TypeDeclaration>, options: JsonToTypeConversionOptions): String =
+        declarations.joinToString("\n\n") { renderDeclaration(it, options) }
+
     fun render(declarations: List<TypeDeclaration>, options: JsonToTypeConversionOptions, warnings: List<String>): String =
         listOfNotNull(
             warnings.joinToString("\n", transform = ::formatWarning).takeIf(String::isNotBlank),
             collectImports(declarations, options).takeIf(String::isNotBlank),
-            declarations.joinToString("\n\n") { renderDeclaration(it, options) },
+            renderDeclarations(declarations, options),
         ).joinToString("\n\n").trim()
 }

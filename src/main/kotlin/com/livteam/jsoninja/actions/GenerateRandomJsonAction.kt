@@ -22,6 +22,7 @@ import com.livteam.jsoninja.services.schema.JsonSchemaDataGenerationService
 import com.livteam.jsoninja.services.schema.JsonSchemaGenerationException
 import com.livteam.jsoninja.ui.component.main.JsoninjaPanelView
 import com.livteam.jsoninja.ui.dialog.generateJson.GenerateJsonDialog
+import com.livteam.jsoninja.ui.dialog.generateJson.GenerateJsonSessionService
 import com.livteam.jsoninja.ui.dialog.generateJson.model.JsonGenerationConfig
 import com.livteam.jsoninja.ui.dialog.generateJson.model.JsonGenerationMode
 import com.livteam.jsoninja.ui.dialog.generateJson.model.SchemaPropertyGenerationMode
@@ -45,8 +46,10 @@ class GenerateRandomJsonAction : DumbAwareAction(
     }
 
     private fun openGenerateDialog(project: Project, panel: JsoninjaPanelView) {
+        val session = project.service<GenerateJsonSessionService>()
+        val dialogSequence = session.beginDialog()
         val dialog = GenerateJsonDialog(project)
-        if (!dialog.showAndGet()) return
+        if (!dialog.showAndGet() || project.isDisposed) return
 
         val selectedConfig = dialog.getConfig()
         val jsonFormatState = panel.presenter.getJsonFormatState()
@@ -56,6 +59,10 @@ class GenerateRandomJsonAction : DumbAwareAction(
         } else {
             selectedConfig
         }
+
+        val needsJson5Tab = requiresJson5Tab(config, panel.presenter.getTabsPresenter().getCurrentFileExtension())
+        fun isFailureCurrent(): Boolean = !project.isDisposed && session.isCurrentDialog(dialogSequence) &&
+            panel.presenter.isGenerationTargetCurrent(target) && panel.presenter.getCurrentEditor() === target.editor
 
         project.service<JsoninjaCoroutineScopeService>().launch {
             try {
@@ -83,7 +90,8 @@ class GenerateRandomJsonAction : DumbAwareAction(
                             }
                         }
 
-                        if (shouldSkipFormatting(config)) {
+                        currentCoroutineContext().ensureActive()
+                        if (outputsJson5(config)) {
                             rawGeneratedJson
                         } else {
                             project.service<JsonFormatterService>().formatJson(
@@ -96,11 +104,13 @@ class GenerateRandomJsonAction : DumbAwareAction(
 
                 withContext(Dispatchers.EDT) {
                     if (project.isDisposed || !panel.presenter.isGenerationTargetCurrent(target)) return@withContext
-                    val isApplied = panel.presenter.setRandomJsonData(
-                        generatedJson,
-                        target,
-                        skipFormatting = true
-                    )
+                    val isApplied = if (needsJson5Tab) {
+                        if (panel.presenter.getCurrentEditor() !== target.editor) return@withContext
+                        panel.presenter.addNewTab(content = generatedJson, fileExtension = "json5")
+                        true
+                    } else {
+                        panel.presenter.setRandomJsonData(generatedJson, target, skipFormatting = true)
+                    }
                     if (isApplied && config.generationMode == JsonGenerationMode.RANDOM) {
                         project.service<RandomJsonGenerationSessionService>().remember(config)
                     }
@@ -109,36 +119,18 @@ class GenerateRandomJsonAction : DumbAwareAction(
                 throw cancellationException
             } catch (cancellationException: ProcessCanceledException) {
                 throw cancellationException
-            } catch (generationException: JsonSchemaGenerationException) {
-                LOG.error(
-                    "Schema generation failed. pointer=${generationException.jsonPointer}, message=${generationException.message}",
-                    generationException
-                )
-                val pointerSuffix = generationException.jsonPointer?.let { jsonPointer ->
-                    LocalizationBundle.message("dialog.generate.json.error.pointer", jsonPointer)
-                } ?: ""
-                val errorMessage = (generationException.message
-                    ?: LocalizationBundle.message("dialog.generate.json.error.generic")) + pointerSuffix
-
-                withContext(Dispatchers.EDT) {
-                    if (project.isDisposed) return@withContext
-                    showErrorNotification(
-                        project = project,
-                        panel = panel,
-                        errorMessage = errorMessage,
-                        allowReopenSchema = config.generationMode == JsonGenerationMode.SCHEMA,
-                    )
-                }
             } catch (exception: Exception) {
-                LOG.error("Unexpected error while generating JSON.", exception)
                 withContext(Dispatchers.EDT) {
-                    if (project.isDisposed) return@withContext
-                    showErrorNotification(
-                        project = project,
-                        panel = panel,
-                        errorMessage = exception.message ?: LocalizationBundle.message("dialog.generate.json.error.generic"),
-                        allowReopenSchema = config.generationMode == JsonGenerationMode.SCHEMA,
-                    )
+                    if (!isFailureCurrent()) return@withContext
+                    LOG.warn("JSON generation failed.", exception)
+                    val pointerSuffix = (exception as? JsonSchemaGenerationException)?.jsonPointer?.let { jsonPointer ->
+                        LocalizationBundle.message("dialog.generate.json.error.pointer", jsonPointer)
+                    }.orEmpty()
+                    val message = exception.message ?: LocalizationBundle.message("dialog.generate.json.error.generic")
+                    val reopenSchema: (() -> Unit)? = if (config.generationMode == JsonGenerationMode.SCHEMA) {
+                        { if (isFailureCurrent()) openGenerateDialog(project, panel) }
+                    } else null
+                    showErrorNotification(project, message + pointerSuffix, reopenSchema)
                 }
             }
         }
@@ -146,9 +138,8 @@ class GenerateRandomJsonAction : DumbAwareAction(
 
     private fun showErrorNotification(
         project: Project,
-        panel: JsoninjaPanelView,
         errorMessage: String,
-        allowReopenSchema: Boolean,
+        reopenSchema: (() -> Unit)?,
     ) {
         val notification = NotificationGroupManager.getInstance()
             .getNotificationGroup(NOTIFICATION_GROUP_ID)
@@ -157,12 +148,10 @@ class GenerateRandomJsonAction : DumbAwareAction(
                 errorMessage,
                 NotificationType.ERROR,
             )
-        if (allowReopenSchema) {
+        if (reopenSchema != null) {
             notification.addAction(
                 NotificationAction.createSimpleExpiring(LocalizationBundle.message("dialog.generate.json.error.reopen")) {
-                    if (!project.isDisposed) {
-                        openGenerateDialog(project, panel)
-                    }
+                    reopenSchema()
                 }
             )
         }
@@ -171,6 +160,13 @@ class GenerateRandomJsonAction : DumbAwareAction(
 
     companion object {
         private const val NOTIFICATION_GROUP_ID = "JSONinja"
+
+        internal fun requiresJson5Tab(config: JsonGenerationConfig, fileExtension: String?): Boolean =
+            fileExtension.equals("json", ignoreCase = true) && outputsJson5(config)
+
+        private fun outputsJson5(config: JsonGenerationConfig): Boolean = config.isJson5 ||
+            (config.generationMode == JsonGenerationMode.SCHEMA &&
+                config.schemaPropertyGenerationMode == SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL_COMMENTED)
     }
 
     override fun update(e: AnActionEvent) {
@@ -180,13 +176,4 @@ class GenerateRandomJsonAction : DumbAwareAction(
     }
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
-
-    private fun shouldSkipFormatting(config: JsonGenerationConfig): Boolean {
-        if (config.isJson5) {
-            return true
-        }
-
-        return config.generationMode == JsonGenerationMode.SCHEMA &&
-            config.schemaPropertyGenerationMode == SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL_COMMENTED
-    }
 }

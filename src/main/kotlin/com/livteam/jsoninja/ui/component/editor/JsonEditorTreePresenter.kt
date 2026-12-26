@@ -2,6 +2,7 @@ package com.livteam.jsoninja.ui.component.editor
 
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.node.TextNode
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.asContextElement
@@ -10,6 +11,7 @@ import com.intellij.openapi.project.Project
 import com.livteam.jsoninja.model.JsonQueryType
 import com.livteam.jsoninja.services.JsoninjaCoroutineScopeService
 import com.livteam.jsoninja.services.JsonObjectMapperService
+import com.livteam.jsoninja.services.PlaceholderMapping
 import com.livteam.jsoninja.services.TemplatePlaceholderSupport
 import com.livteam.jsoninja.utils.JsonPathHelper
 import com.livteam.jsoninja.utils.JsonPathSegment
@@ -31,12 +33,6 @@ class JsonEditorTreePresenter(
     private val project: Project,
     private val view: JsonEditorTreeView
 ) {
-    companion object {
-        private const val TREE_ROOT_LABEL = "ROOT"
-        private const val TREE_VALUE_PREFIX = "value"
-        private const val PLACEHOLDER_OPEN = "{{"
-    }
-
     private val objectMapperService = service<JsonObjectMapperService>()
     private val coroutineScope: CoroutineScope = project.service<JsoninjaCoroutineScopeService>().createChildScope()
     private var refreshTreeJob: Job? = null
@@ -62,7 +58,9 @@ class JsonEditorTreePresenter(
                         return@withContext
                     }
                     when (buildResult) {
-                        is TreeBuildResult.Success -> view.setTreeModel(buildResult.model)
+                        is TreeBuildResult.Success -> view.setTreeModel(buildResult.model) {
+                            sequence == refreshSequence.get() && isCurrentDocument()
+                        }
                         TreeBuildResult.Empty -> view.setEmptyState()
                         is TreeBuildResult.InvalidJson -> view.setInvalidJsonState(buildResult.line, buildResult.column)
                     }
@@ -91,29 +89,11 @@ class JsonEditorTreePresenter(
         }
 
         return try {
-            val textToParse: String
-            val placeholderLookup: Map<String, String>
-            if (jsonText.contains(PLACEHOLDER_OPEN)) {
-                val replacementResult = TemplatePlaceholderSupport.extractAndReplaceValuePlaceholders(jsonText)
-                if (!replacementResult.isSuccessful) {
-                    throw IllegalArgumentException("Invalid placeholder syntax")
-                }
-                textToParse = replacementResult.replacedText
-                placeholderLookup = if (replacementResult.mappings.isEmpty()) {
-                    emptyMap()
-                } else {
-                    replacementResult.mappings.associate { placeholderMapping ->
-                        placeholderMapping.sentinelToken to placeholderMapping.originalPlaceholder
-                    }
-                }
-            } else {
-                textToParse = jsonText
-                placeholderLookup = emptyMap()
-            }
-
-            val jsonNode = objectMapperService.readTreeFast(textToParse)
-            val rootNode = createRootTreeNode(jsonNode, placeholderLookup)
-            TreeBuildResult.Success(DefaultTreeModel(rootNode))
+            val replacement = TemplatePlaceholderSupport.extractAndReplaceValuePlaceholders(jsonText)
+            if (!replacement.isSuccessful) return TreeBuildResult.InvalidJson(null, null)
+            val jsonNode = objectMapperService.readTreeFast(replacement.replacedText)
+            if (jsonNode.isMissingNode) return TreeBuildResult.Empty
+            TreeBuildResult.Success(JsonEditorTreeModel(jsonNode, replacement.mappings))
         } catch (cancellationException: CancellationException) {
             throw cancellationException
         } catch (exception: JsonProcessingException) {
@@ -127,44 +107,60 @@ class JsonEditorTreePresenter(
         }
     }
 
-    private fun createRootTreeNode(
-        jsonNode: JsonNode,
-        placeholderLookup: Map<String, String>,
-    ): LazyJsonTreeNode {
-        return when {
-            jsonNode.isObject -> ObjectContainerJsonTreeNode(
-                parentNode = null,
-                indexInParent = 0,
-                depth = 0,
-                keyText = TREE_ROOT_LABEL,
-                rawKeyName = null,
-                pathSegment = null,
-                objectNode = jsonNode,
-                placeholderLookup = placeholderLookup,
-            )
-            jsonNode.isArray -> ArrayContainerJsonTreeNode(
-                parentNode = null,
-                indexInParent = 0,
-                depth = 0,
-                keyText = TREE_ROOT_LABEL,
-                rawKeyName = null,
-                pathSegment = null,
-                arrayNode = jsonNode,
-                placeholderLookup = placeholderLookup,
-            )
-            else -> SingleChildJsonTreeNode(
-                displayText = TREE_ROOT_LABEL,
-                childKeyText = TREE_VALUE_PREFIX,
-                childJsonNode = jsonNode,
-                placeholderLookup = placeholderLookup,
-            )
-        }
-    }
-
     private sealed interface TreeBuildResult {
         data class Success(val model: DefaultTreeModel) : TreeBuildResult
         data object Empty : TreeBuildResult
         data class InvalidJson(val line: Int?, val column: Int?) : TreeBuildResult
+    }
+}
+
+internal class JsonEditorTreeModel(
+    private val jsonNode: JsonNode,
+    private val mappings: List<PlaceholderMapping>,
+) : DefaultTreeModel(createRootTreeNode(jsonNode, mappings.associate { it.sentinelToken to it.originalPlaceholder })) {
+    // Search shares only the parsed JSON, never the mutable child cache used by Swing.
+    fun searchRoot(): LazyJsonTreeNode =
+        createRootTreeNode(jsonNode, mappings.associate { it.sentinelToken to it.originalPlaceholder })
+
+    fun restorePlaceholders(serialized: String): String = TemplatePlaceholderSupport.restorePlaceholders(serialized, mappings)
+
+    companion object {
+        private const val TREE_ROOT_LABEL = "ROOT"
+        private const val TREE_VALUE_PREFIX = "value"
+
+        private fun createRootTreeNode(
+            jsonNode: JsonNode,
+            placeholderLookup: Map<String, String>,
+        ): LazyJsonTreeNode {
+            return when {
+                jsonNode.isObject && !jsonNode.isEmpty -> ObjectContainerJsonTreeNode(
+                    parentNode = null,
+                    indexInParent = 0,
+                    depth = 0,
+                    keyText = TREE_ROOT_LABEL,
+                    rawKeyName = null,
+                    pathSegment = null,
+                    objectNode = jsonNode,
+                    placeholderLookup = placeholderLookup,
+                )
+                jsonNode.isArray && !jsonNode.isEmpty -> ArrayContainerJsonTreeNode(
+                    parentNode = null,
+                    indexInParent = 0,
+                    depth = 0,
+                    keyText = TREE_ROOT_LABEL,
+                    rawKeyName = null,
+                    pathSegment = null,
+                    arrayNode = jsonNode,
+                    placeholderLookup = placeholderLookup,
+                )
+                else -> SingleChildJsonTreeNode(
+                    displayText = TREE_ROOT_LABEL,
+                    childKeyText = TREE_VALUE_PREFIX,
+                    childJsonNode = jsonNode,
+                    placeholderLookup = placeholderLookup,
+                )
+            }
+        }
     }
 }
 
@@ -178,6 +174,7 @@ internal enum class JsonTreeValueKind {
     BOOLEAN,
     NULL,
     PLACEHOLDER,
+    RANGE,
 }
 
 internal sealed interface JsonTreePathSegment {
@@ -200,6 +197,16 @@ internal sealed class LazyJsonTreeNode(
     val pathSegment: JsonTreePathSegment?,
     val displayText: String,
 ) : TreeNode {
+    private var childCache: Array<LazyJsonTreeNode?>? = null
+
+    final override fun getChildAt(childIndex: Int): LazyJsonTreeNode {
+        if (childIndex !in 0 until childCount) throw IndexOutOfBoundsException(childIndex)
+        val cache = childCache ?: arrayOfNulls<LazyJsonTreeNode>(childCount).also { childCache = it }
+        return cache[childIndex] ?: createChild(childIndex).also { cache[childIndex] = it }
+    }
+
+    internal abstract fun createChild(index: Int): LazyJsonTreeNode
+
     override fun getParent(): TreeNode? = parentNode
 
     override fun toString(): String = displayText
@@ -278,22 +285,55 @@ internal sealed class LazyJsonTreeNode(
     }
 }
 
-private class LazyChildCache(private val size: Int) {
-    private var dense: Array<LazyJsonTreeNode?>? = null
-    private var sparse: HashMap<Int, LazyJsonTreeNode>? = null
+// Keep each expansion within the smallest manual row increment, even for nested or flattened arrays.
+internal const val JSON_TREE_PAGE_SIZE = 500
 
-    fun getOrCreate(index: Int, factory: () -> LazyJsonTreeNode): LazyJsonTreeNode {
-        if (size <= DENSE_CHILD_CACHE_LIMIT) {
-            val array = dense ?: arrayOfNulls<LazyJsonTreeNode>(size).also { dense = it }
-            return array[index] ?: factory().also { array[index] = it }
+private class JsonTreeChildren(
+    private val end: Int,
+    private val start: Int = 0,
+    private val createItem: (parent: LazyJsonTreeNode, indexInParent: Int, itemIndex: Int) -> LazyJsonTreeNode,
+) {
+    private val span = run {
+        var size = 1
+        while ((end - start - 1) / size >= JSON_TREE_PAGE_SIZE) size *= JSON_TREE_PAGE_SIZE
+        size
+    }
+    val count = if (end == start) 0 else (end - start - 1) / span + 1
+
+    fun createChild(parent: LazyJsonTreeNode, index: Int): LazyJsonTreeNode {
+        val first = start + index * span
+        return if (span == 1) {
+            createItem(parent, index, first)
+        } else {
+            val limit = first + minOf(span, end - first)
+            JsonTreeRangeNode(parent, index, "[$first…${limit - 1}]", JsonTreeChildren(limit, first, createItem))
         }
-        val map = sparse ?: HashMap<Int, LazyJsonTreeNode>().also { sparse = it }
-        return map.getOrPut(index, factory)
     }
+}
 
-    companion object {
-        private const val DENSE_CHILD_CACHE_LIMIT = 256
-    }
+private class JsonTreeRangeNode(
+    parent: LazyJsonTreeNode,
+    index: Int,
+    label: String,
+    private val items: JsonTreeChildren,
+) : LazyJsonTreeNode(
+    parentNode = parent,
+    indexInParent = index,
+    depth = parent.depth + 1,
+    keyText = label,
+    rawKeyName = null,
+    valueText = null,
+    rawCopyValue = null,
+    valueKind = JsonTreeValueKind.RANGE,
+    containerCount = items.count,
+    jsonNode = null,
+    pathSegment = null,
+    displayText = label,
+) {
+    override fun getChildCount(): Int = items.count
+    override fun getAllowsChildren(): Boolean = true
+    override fun isLeaf(): Boolean = false
+    override fun createChild(index: Int) = items.createChild(this, index)
 }
 
 private class LeafJsonTreeNode(
@@ -327,9 +367,7 @@ private class LeafJsonTreeNode(
 
     override fun isLeaf(): Boolean = true
 
-    override fun getChildAt(childIndex: Int): TreeNode {
-        throw IndexOutOfBoundsException("Leaf node has no children: index=$childIndex")
-    }
+    override fun createChild(index: Int): Nothing = throw IndexOutOfBoundsException(index)
 }
 
 private class SingleChildJsonTreeNode(
@@ -351,29 +389,22 @@ private class SingleChildJsonTreeNode(
     pathSegment = null,
     displayText = displayText,
 ) {
-    private var childNode: LeafJsonTreeNode? = null
-
     override fun getChildCount(): Int = 1
 
     override fun getAllowsChildren(): Boolean = true
 
     override fun isLeaf(): Boolean = false
 
-    override fun getChildAt(childIndex: Int): TreeNode {
-        if (childIndex != 0) {
-            throw IndexOutOfBoundsException("Index $childIndex out of bounds for length 1")
-        }
-        return childNode ?: createScalarLeafNode(
-            parentNode = this,
-            indexInParent = 0,
-            depth = depth + 1,
-            keyText = childKeyText,
-            rawKeyName = null,
-            valueNode = childJsonNode,
-            pathSegment = null,
-            placeholderLookup = placeholderLookup,
-        ).also { childNode = it }
-    }
+    override fun createChild(index: Int): LazyJsonTreeNode = createScalarLeafNode(
+        parentNode = this,
+        indexInParent = index,
+        depth = depth + 1,
+        keyText = childKeyText,
+        rawKeyName = null,
+        valueNode = childJsonNode,
+        pathSegment = null,
+        placeholderLookup = placeholderLookup,
+    )
 }
 
 private class ArrayContainerJsonTreeNode(
@@ -391,7 +422,7 @@ private class ArrayContainerJsonTreeNode(
     depth = depth,
     keyText = keyText,
     rawKeyName = rawKeyName,
-    valueText = null,
+    valueText = if (arrayNode.isEmpty) "[]" else null,
     rawCopyValue = if (arrayNode.isEmpty) "[]" else null,
     valueKind = if (arrayNode.isEmpty) JsonTreeValueKind.EMPTY_ARRAY else JsonTreeValueKind.ARRAY,
     containerCount = arrayNode.size(),
@@ -399,48 +430,23 @@ private class ArrayContainerJsonTreeNode(
     pathSegment = pathSegment,
     displayText = if (arrayNode.isEmpty) "$keyText : []" else "$keyText [${arrayNode.size()}]",
 ) {
-    private val totalChildCount: Int = if (arrayNode.isEmpty) 1 else arrayNode.size()
-    private var childCache: LazyChildCache? = null
-
-    override fun getChildCount(): Int = totalChildCount
-
-    override fun getAllowsChildren(): Boolean = true
-
-    override fun isLeaf(): Boolean = false
-
-    override fun getChildAt(childIndex: Int): TreeNode {
-        if (childIndex < 0 || childIndex >= totalChildCount) {
-            throw IndexOutOfBoundsException("Index $childIndex out of bounds for length $totalChildCount")
-        }
-        val cache = childCache ?: LazyChildCache(totalChildCount).also { childCache = it }
-        return cache.getOrCreate(childIndex) {
-            if (arrayNode.isEmpty) {
-                LeafJsonTreeNode(
-                    parentNode = this,
-                    indexInParent = 0,
-                    depth = depth + 1,
-                    keyText = LAZY_TREE_VALUE_PREFIX,
-                    rawKeyName = null,
-                    valueText = "[]",
-                    rawCopyValue = "[]",
-                    valueKind = JsonTreeValueKind.EMPTY_ARRAY,
-                    jsonNode = arrayNode,
-                    pathSegment = null,
-                )
-            } else {
-                createArrayElementNode(
-                    parentNode = this,
-                    indexInParent = childIndex,
-                    depth = depth + 1,
-                    itemLabel = "[$childIndex]",
-                    rawKeyName = "[$childIndex]",
-                    pathSegment = JsonTreePathSegment.ArrayIndex(childIndex),
-                    itemNode = arrayNode.get(childIndex),
-                    placeholderLookup = placeholderLookup,
-                )
-            }
-        }
+    private val items = JsonTreeChildren(arrayNode.size()) { parent, index, itemIndex ->
+        createJsonTreeNode(
+            parentNode = parent,
+            indexInParent = index,
+            depth = parent.depth + 1,
+            itemLabel = "[$itemIndex]",
+            rawKeyName = null,
+            pathSegment = JsonTreePathSegment.ArrayIndex(itemIndex),
+            itemNode = arrayNode.get(itemIndex),
+            placeholderLookup = placeholderLookup,
+        )
     }
+
+    override fun getChildCount(): Int = items.count
+    override fun getAllowsChildren(): Boolean = !arrayNode.isEmpty
+    override fun isLeaf(): Boolean = arrayNode.isEmpty
+    override fun createChild(index: Int) = items.createChild(this, index)
 }
 
 private class ObjectContainerJsonTreeNode(
@@ -473,91 +479,36 @@ private class ObjectContainerJsonTreeNode(
         val totalChildCount: Int,
     )
 
-    private var layout: FieldLayout? = null
-    private var childCache: LazyChildCache? = null
+    private val layout by lazy(LazyThreadSafetyMode.NONE) { buildLayout() }
+    private val items by lazy(LazyThreadSafetyMode.NONE) { JsonTreeChildren(layout.totalChildCount, createItem = ::createItem) }
 
-    override fun getChildCount(): Int {
-        if (objectNode.isEmpty) {
-            return 0
-        }
-        return getOrBuildLayout().totalChildCount
-    }
-
+    override fun getChildCount(): Int = items.count
     override fun getAllowsChildren(): Boolean = !objectNode.isEmpty
-
     override fun isLeaf(): Boolean = objectNode.isEmpty
+    override fun createChild(index: Int) = items.createChild(this, index)
 
-    override fun getChildAt(childIndex: Int): TreeNode {
-        val fieldLayout = getOrBuildLayout()
-        if (childIndex < 0 || childIndex >= fieldLayout.totalChildCount) {
-            throw IndexOutOfBoundsException("Index $childIndex out of bounds for length ${fieldLayout.totalChildCount}")
-        }
-        val cache = childCache ?: LazyChildCache(fieldLayout.totalChildCount).also { childCache = it }
-        return cache.getOrCreate(childIndex) {
-            val fieldIndex = findFieldIndex(fieldLayout.cumulativeEndIndices, childIndex)
-            val fieldName = fieldLayout.fieldNames[fieldIndex]
-            val fieldNode = fieldLayout.fieldNodes[fieldIndex]
-            val rangeStart = if (fieldIndex == 0) 0 else fieldLayout.cumulativeEndIndices[fieldIndex - 1]
-            when {
-                fieldNode.isObject -> ObjectContainerJsonTreeNode(
-                    parentNode = this,
-                    indexInParent = childIndex,
-                    depth = depth + 1,
-                    keyText = fieldName,
-                    rawKeyName = fieldName,
-                    pathSegment = JsonTreePathSegment.Property(fieldName),
-                    objectNode = fieldNode,
-                    placeholderLookup = placeholderLookup,
-                )
-                fieldNode.isArray -> {
-                    if (fieldNode.isEmpty) {
-                        LeafJsonTreeNode(
-                            parentNode = this,
-                            indexInParent = childIndex,
-                            depth = depth + 1,
-                            keyText = fieldName,
-                            rawKeyName = fieldName,
-                            valueText = "[]",
-                            rawCopyValue = "[]",
-                            valueKind = JsonTreeValueKind.EMPTY_ARRAY,
-                            jsonNode = fieldNode,
-                            pathSegment = JsonTreePathSegment.Property(fieldName),
-                        )
-                    } else {
-                        val arrayIndex = childIndex - rangeStart
-                        val arrayItemLabel = if (fieldName.isEmpty()) {
-                            "[$arrayIndex]"
-                        } else {
-                            "$fieldName[$arrayIndex]"
-                        }
-                        createArrayElementNode(
-                            parentNode = this,
-                            indexInParent = childIndex,
-                            depth = depth + 1,
-                            itemLabel = arrayItemLabel,
-                            rawKeyName = fieldName.ifEmpty { "[$arrayIndex]" },
-                            pathSegment = JsonTreePathSegment.PropertyArrayIndex(fieldName, arrayIndex),
-                            itemNode = fieldNode.get(arrayIndex),
-                            placeholderLookup = placeholderLookup,
-                        )
-                    }
-                }
-                else -> createScalarLeafNode(
-                    parentNode = this,
-                    indexInParent = childIndex,
-                    depth = depth + 1,
-                    keyText = fieldName,
-                    rawKeyName = fieldName,
-                    valueNode = fieldNode,
-                    pathSegment = JsonTreePathSegment.Property(fieldName),
-                    placeholderLookup = placeholderLookup,
-                )
-            }
-        }
+    private fun createItem(parent: LazyJsonTreeNode, index: Int, itemIndex: Int): LazyJsonTreeNode {
+        val fieldIndex = findFieldIndex(layout.cumulativeEndIndices, itemIndex)
+        val fieldName = layout.fieldNames[fieldIndex]
+        val fieldNode = layout.fieldNodes[fieldIndex]
+        val label = displayKey(fieldName)
+        val flatten = fieldNode.isArray && !fieldNode.isEmpty
+        val rangeStart = if (fieldIndex == 0) 0 else layout.cumulativeEndIndices[fieldIndex - 1]
+        val arrayIndex = itemIndex - rangeStart
+        return createJsonTreeNode(
+            parentNode = parent,
+            indexInParent = index,
+            depth = parent.depth + 1,
+            itemLabel = if (flatten) "$label[$arrayIndex]" else label,
+            rawKeyName = fieldName,
+            pathSegment = if (flatten) JsonTreePathSegment.PropertyArrayIndex(fieldName, arrayIndex)
+                else JsonTreePathSegment.Property(fieldName),
+            itemNode = if (flatten) fieldNode.get(arrayIndex) else fieldNode,
+            placeholderLookup = placeholderLookup,
+        )
     }
 
-    private fun getOrBuildLayout(): FieldLayout {
-        layout?.let { return it }
+    private fun buildLayout(): FieldLayout {
         val fieldCount = objectNode.size()
         val fieldNames = Array(fieldCount) { "" }
         val fieldNodes = arrayOfNulls<JsonNode>(fieldCount)
@@ -581,13 +532,16 @@ private class ObjectContainerJsonTreeNode(
             fieldNodes = fieldNodes as Array<JsonNode>,
             cumulativeEndIndices = cumulativeEndIndices,
             totalChildCount = totalChildren,
-        ).also { layout = it }
+        )
     }
 }
 
-private const val LAZY_TREE_VALUE_PREFIX = "value"
+private fun displayKey(name: String): String =
+    if (name.isBlank() || name.any { it == '[' || it == ']' || it == '\"' || it == '\\' || it < ' ' }) {
+        TextNode.valueOf(name).toString()
+    } else name
 
-private fun createArrayElementNode(
+private fun createJsonTreeNode(
     parentNode: LazyJsonTreeNode,
     indexInParent: Int,
     depth: Int,
@@ -642,6 +596,8 @@ private fun createScalarLeafNode(
     placeholderLookup: Map<String, String>,
 ): LeafJsonTreeNode {
     val (valueText, rawCopyValue, kind) = when {
+        valueNode.isObject -> Triple("{}", "{}", JsonTreeValueKind.EMPTY_OBJECT)
+        valueNode.isArray -> Triple("[]", "[]", JsonTreeValueKind.EMPTY_ARRAY)
         valueNode.isNull -> Triple("null", "null", JsonTreeValueKind.NULL)
         valueNode.isBoolean -> {
             val boolText = valueNode.booleanValue().toString()
@@ -657,7 +613,7 @@ private fun createScalarLeafNode(
             if (placeholder != null) {
                 Triple(placeholder, placeholder, JsonTreeValueKind.PLACEHOLDER)
             } else {
-                Triple("\"$rawText\"", rawText, JsonTreeValueKind.STRING)
+                Triple(valueNode.toString(), rawText, JsonTreeValueKind.STRING)
             }
         }
         else -> {

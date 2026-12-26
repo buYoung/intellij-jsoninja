@@ -53,6 +53,13 @@ fn referenced_names(reference: &TypeReference, names: &mut BTreeSet<String>) {
     }
 }
 
+// In both C grammars a bitfield_clause follows its declarator, before the next comma.
+pub(super) fn is_bitfield(declarator: Node<'_>) -> bool {
+    std::iter::successors(declarator.next_sibling(), Node::next_sibling)
+        .find(|node| !node.is_extra())
+        .is_some_and(|node| node.kind() == "bitfield_clause")
+}
+
 fn has_single_declarator(node: Node<'_>) -> bool {
     let mut cursor = node.walk();
     node.children_by_field_name("declarator", &mut cursor).count() == 1
@@ -74,7 +81,14 @@ fn visit(node: Node<'_>, source: &[u8], diagnostics: &mut Vec<Diagnostic>, out: 
             for declarator in node.children_by_field_name("declarator", &mut cursor) {
                 let name = declarator_name(declarator, source);
                 if name.is_empty() { continue; }
-                if matches!(ty.kind(), "struct_specifier" | "enum_specifier") && ty.child_by_field_name("body").is_some() && declarator.kind() == "type_identifier" {
+                let is_record_alias = matches!(ty.kind(), "struct_specifier" | "enum_specifier") && declarator.kind() == "type_identifier";
+                // The IR shares one namespace for tags and typedefs. `typedef struct T T;`
+                // already refers to T and must not replace the record with a cyclic alias.
+                if is_record_alias && ty.child_by_field_name("body").is_none()
+                    && ty.child_by_field_name("name").is_some_and(|tag| text(tag, source) == name) {
+                    continue;
+                }
+                if is_record_alias && ty.child_by_field_name("body").is_some() {
                     let declaration = parse_record(ty, node, name.clone(), source, diagnostics, entries, collections);
                     if let Some(tag) = ty.child_by_field_name("name") {
                         let tag_name = text_owned(tag, source);
@@ -162,7 +176,6 @@ fn parse_record(node: Node<'_>, outer: Node<'_>, name: String, source: &[u8], di
             continue;
         }
         let Some(ty) = field.child_by_field_name("type") else { continue; };
-        let is_bitfield = named_children(field).iter().any(|n| n.kind() == "bitfield_clause");
         let mut cursor = field.walk();
         let declarators = field.children_by_field_name("declarator", &mut cursor).collect::<Vec<_>>();
         if declarators.is_empty() {
@@ -172,7 +185,7 @@ fn parse_record(node: Node<'_>, outer: Node<'_>, name: String, source: &[u8], di
             let field_name = declarator_name(declarator, source);
             if field_name.is_empty() { continue; }
             let base = type_parser::c::parse(ty, source, &BTreeSet::new(), diagnostics, Some(&name));
-            let reference = if is_bitfield {
+            let reference = if is_bitfield(declarator) {
                 type_parser::unknown_type_with_message("c.bitfield.unsupported", "Bit-field width and storage are not represented.".into(), field, source, diagnostics, Some(&name))
             } else { apply_declarator(declarator, base, text(ty, source) == "char", source, diagnostics, Some(&name), false) };
             let optional = marker(field, source, "/* JSONinja optional v1 */");
@@ -205,5 +218,44 @@ fn expand_collections(reference: &mut TypeReference, collections: &std::collecti
         TypeReference::Nullable { wrapped_type, .. } => expand_collections(wrapped_type, collections, active, owner, diagnostics),
         TypeReference::Map { key_type, value_type, .. } => { expand_collections(key_type, collections, active, owner, diagnostics); expand_collections(value_type, collections, active, owner, diagnostics); }
         _ => {}
+    }
+}
+
+#[cfg(all(test, feature = "language-grammars"))]
+mod tests {
+    use crate::analyzer::analyze_source;
+    use crate::ir::{DeclarationKind, PrimitiveKind, TypeReference};
+    use crate::language::SupportedLanguage;
+
+    #[test]
+    fn c_same_name_typedef_does_not_shadow_the_record() {
+        for source in [
+            "struct Root { int id; }; typedef struct Root Root;",
+            "typedef struct Root Root; struct Root { int id; };",
+        ] {
+            let result = analyze_source(SupportedLanguage::C, source).unwrap();
+            assert!(result.diagnostics.is_empty(), "{result:?}");
+            assert_eq!(result.declarations.len(), 1);
+            assert_eq!(result.declarations[0].kind, DeclarationKind::Struct);
+            assert_eq!(result.declarations[0].fields[0].name, "id");
+        }
+    }
+
+    #[test]
+    fn c_and_cpp_bitfield_clauses_only_affect_their_own_declarators() {
+        let source = "struct Root { unsigned short first, flag /* width */ : 1, last; signed char byte; signed long long int total; long double ratio; };";
+        for (language, warning) in [(SupportedLanguage::C, "c.bitfield.unsupported"), (SupportedLanguage::Cpp, "cpp.bitfield.unsupported")] {
+            let result = analyze_source(language, source).unwrap();
+            assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+            assert_eq!(result.diagnostics[0].code, warning);
+            let fields = &result.declarations[0].fields;
+            assert_eq!(fields.len(), 6);
+            assert_eq!(fields[1].name, "flag");
+            assert!(matches!(fields[1].type_reference, TypeReference::Unknown { .. }));
+            for index in [0, 2, 3, 4] {
+                assert!(matches!(fields[index].type_reference, TypeReference::Primitive { primitive: PrimitiveKind::Integer, .. }));
+            }
+            assert!(matches!(fields[5].type_reference, TypeReference::Primitive { primitive: PrimitiveKind::Decimal, .. }));
+        }
     }
 }

@@ -3,6 +3,7 @@ package com.livteam.jsoninja.actions
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.Toggleable
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.DumbAwareToggleAction
 import com.livteam.jsoninja.LocalizationBundle
@@ -16,6 +17,12 @@ class ToggleJsonDiffAutoSortAction : DumbAwareToggleAction(
     LocalizationBundle.messagePointer("action.diff.sort.auto.description"),
     AllIcons.ObjectBrowser.Sorted
 ) {
+    override fun actionPerformed(e: AnActionEvent) {
+        setSelected(e, !isSelected(e))
+        // ToggleAction otherwise displays the requested value even when the warning was cancelled.
+        Toggleable.setSelected(e.presentation, isSelected(e))
+    }
+
     override fun isSelected(e: AnActionEvent): Boolean {
         return JsonDiffActionUtils.getTarget(e)?.session?.shouldAutoSort == true
     }

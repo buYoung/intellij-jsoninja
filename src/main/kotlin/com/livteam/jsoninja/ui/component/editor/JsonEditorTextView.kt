@@ -63,13 +63,19 @@ class JsonEditorTextView(
     private var isLargeDocumentFastMode = false
     private var isEmptyHighlighterActive = false
     private var isLongLineActive = false
+    private var longLineCount = 0
     private var fastModeBanner: EditorNotificationPanel? = null
     private var fastModePrettifyLink: HyperlinkLabel? = null
     @Volatile
     private var isDisposed = false
 
     private val largeDocumentDisplayModeListener = object : DocumentListener {
+        private var removedLongLines = 0
+
         override fun beforeDocumentChange(event: DocumentEvent) {
+            removedLongLines = if (longLineCount > 0) {
+                countLongLines(event.document, event.offset, event.offset + event.oldLength)
+            } else 0
             if (isLargeDocumentFastMode && isEmptyHighlighterActive) {
                 return
             }
@@ -109,7 +115,16 @@ class JsonEditorTextView(
             val document = event.document
             val textLength = document.textLength
             val isHuge = textLength >= HUGE_DOCUMENT_HIGHLIGHTER_THRESHOLD
-            val hasLongLine = if (isHuge) false else hasLongLine(document)
+            // Both boundary lines participate: inserting/splitting or deleting/joining a newline can
+            // change their length even when the fragment itself is tiny. Huge mode skips tracking.
+            val oldLength = textLength - event.newLength + event.oldLength
+            longLineCount = when {
+                isHuge -> 0
+                oldLength >= HUGE_DOCUMENT_HIGHLIGHTER_THRESHOLD -> countLongLines(document)
+                else -> longLineCount - removedLongLines +
+                    countLongLines(document, event.offset, event.offset + event.newLength)
+            }
+            val hasLongLine = longLineCount > 0
             val shouldUseFastMode = isHuge || textLength >= LARGE_DOCUMENT_FAST_MODE_THRESHOLD || hasLongLine
             val shouldUseEmptyHighlighter = isHuge || hasLongLine
             if (shouldUseFastMode != isLargeDocumentFastMode ||
@@ -199,7 +214,8 @@ class JsonEditorTextView(
                 installEditorContextMenu(this)
                 val textLength = document.textLength
                 val isHuge = textLength >= HUGE_DOCUMENT_HIGHLIGHTER_THRESHOLD
-                val hasLongLine = if (isHuge) false else hasLongLine(document)
+                longLineCount = if (isHuge) 0 else countLongLines(document)
+                val hasLongLine = longLineCount > 0
                 val shouldUseFastMode = isHuge || textLength >= LARGE_DOCUMENT_FAST_MODE_THRESHOLD || hasLongLine
                 val shouldUseEmptyHighlighter = isHuge || hasLongLine
                 if (shouldUseFastMode || shouldUseEmptyHighlighter || isLargeDocumentFastMode || isEmptyHighlighterActive || hasLongLine || isLongLineActive) {
@@ -388,29 +404,22 @@ class JsonEditorTextView(
         if (event.newLength >= LONG_LINE_FAST_MODE_THRESHOLD && hasLongLine(event.newFragment)) {
             return true
         }
-        if (projectedLength >= LONG_LINE_FAST_MODE_THRESHOLD && event.newLength > 0 && document.lineCount > 0) {
-            val lineNumber = document.getLineNumber(event.offset)
-            val currentLineLength = document.getLineEndOffset(lineNumber) - document.getLineStartOffset(lineNumber)
-            if (currentLineLength + event.newLength >= LONG_LINE_FAST_MODE_THRESHOLD &&
-                event.newFragment.indexOf('\n') < 0
-            ) {
-                return true
-            }
-        }
-        return false
+        if (projectedLength < LONG_LINE_FAST_MODE_THRESHOLD || document.lineCount == 0) return false
+        val end = event.offset + event.oldLength
+        val prefixLength = event.offset - document.getLineStartOffset(document.getLineNumber(event.offset))
+        val suffixLength = document.getLineEndOffset(document.getLineNumber(end)) - end
+        if (prefixLength + event.newLength + suffixLength < LONG_LINE_FAST_MODE_THRESHOLD) return false
+        val firstBreak = event.newFragment.indexOf('\n')
+        return firstBreak < 0 || prefixLength + firstBreak >= LONG_LINE_FAST_MODE_THRESHOLD ||
+            event.newLength - event.newFragment.lastIndexOf('\n') - 1 + suffixLength >= LONG_LINE_FAST_MODE_THRESHOLD
     }
 
-    private fun hasLongLine(document: Document): Boolean {
-        if (document.textLength < LONG_LINE_FAST_MODE_THRESHOLD) {
-            return false
+    private fun countLongLines(document: Document, start: Int = 0, end: Int = document.textLength): Int {
+        if (document.textLength < LONG_LINE_FAST_MODE_THRESHOLD) return 0
+        val lines = document.getLineNumber(start)..document.getLineNumber(end)
+        return lines.count { line ->
+            document.getLineEndOffset(line) - document.getLineStartOffset(line) >= LONG_LINE_FAST_MODE_THRESHOLD
         }
-        val lineCount = document.lineCount
-        for (line in 0 until lineCount) {
-            if (document.getLineEndOffset(line) - document.getLineStartOffset(line) >= LONG_LINE_FAST_MODE_THRESHOLD) {
-                return true
-            }
-        }
-        return false
     }
 
     private fun hasLongLine(text: CharSequence): Boolean {

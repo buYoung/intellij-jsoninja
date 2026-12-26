@@ -5,7 +5,7 @@ use tree_sitter::Node;
 use crate::diagnostics::Diagnostic;
 use crate::ir::{Declaration, DeclarationKind, EnumValue, Field, TypeParameter};
 use crate::language::SupportedLanguage;
-use crate::source::{children, clean_member_name, named_children, named_children_of_kind, span, text, text_owned};
+use crate::source::{clean_member_name, has_token, named_children, named_children_of_kind, span, text, text_owned};
 use crate::type_parser;
 
 use super::{extract_decorator_annotations, walk_nodes};
@@ -56,7 +56,7 @@ fn parse_interface_declaration(
             diagnostics,
             Some(name.as_str()),
         ),
-        fields: parse_interface_fields(
+        fields: parse_fields(
             node,
             source_bytes,
             &type_parameter_names,
@@ -133,7 +133,7 @@ fn parse_class_declaration(
             diagnostics,
             Some(name.as_str()),
         ),
-        fields: parse_class_fields(
+        fields: parse_fields(
             node,
             source_bytes,
             &type_parameter_names,
@@ -282,7 +282,7 @@ fn parse_class_heritage(
                     if let Some(value_node) = heritage_member_node.child_by_field_name("value") {
                         super_types.push(type_parser::parse_type_reference(
                             SupportedLanguage::TypeScript,
-                            value_node,
+                            if value_node.kind() == "identifier" { heritage_member_node } else { value_node },
                             source_bytes,
                             type_parameter_names,
                             diagnostics,
@@ -310,27 +310,7 @@ fn parse_class_heritage(
     super_types
 }
 
-fn parse_interface_fields(
-    node: Node<'_>,
-    source_bytes: &[u8],
-    type_parameter_names: &BTreeSet<String>,
-    diagnostics: &mut Vec<Diagnostic>,
-    declaration_name: Option<&str>,
-) -> Vec<Field> {
-    let Some(body_node) = node.child_by_field_name("body") else {
-        return Vec::new();
-    };
-
-    parse_property_signature_fields(
-        body_node,
-        source_bytes,
-        type_parameter_names,
-        diagnostics,
-        declaration_name,
-    )
-}
-
-fn parse_class_fields(
+fn parse_fields(
     node: Node<'_>,
     source_bytes: &[u8],
     type_parameter_names: &BTreeSet<String>,
@@ -341,89 +321,29 @@ fn parse_class_fields(
         return Vec::new();
     };
     let mut fields = Vec::new();
-    for field_node in named_children_of_kind(body_node, "public_field_definition") {
-        let source_name = field_node
-            .child_by_field_name("name")
-            .map(|child_node| clean_member_name(text(child_node, source_bytes)))
-            .unwrap_or_default();
-        let type_reference = field_node
-            .child_by_field_name("type")
-            .and_then(|child_node| named_children(child_node).into_iter().next())
-            .map(|child_node| {
-                type_parser::parse_type_reference(
-                    SupportedLanguage::TypeScript,
-                    child_node,
+    for member in named_children(body_node) {
+        match member.kind() {
+            "public_field_definition" if has_token(member, "static") => continue,
+            "property_signature" | "public_field_definition" => {
+                if let Some(field) = Field::from_typescript_property(
+                    member,
                     source_bytes,
                     type_parameter_names,
                     diagnostics,
                     declaration_name,
-                )
-            })
-            .unwrap_or_else(|| type_parser::unknown_type(field_node, source_bytes));
-        fields.push(Field {
-            name: source_name.clone(),
-            source_name,
-            optional: text(field_node, source_bytes).contains('?'),
-            span: span(field_node),
-            annotations: extract_decorator_annotations(field_node, source_bytes),
-            type_reference,
-        });
+                    extract_decorator_annotations(member, source_bytes),
+                ) {
+                    fields.push(field);
+                }
+            }
+            _ if body_node.kind() == "interface_body" => diagnostics.push(Diagnostic::warning(
+                "typescript.interface.member_ignored",
+                format!("Unsupported interface member `{}` was ignored.", member.kind()),
+                Some(span(member)),
+                declaration_name,
+            )),
+            _ => {}
+        }
     }
-    fields
-}
-
-fn parse_property_signature_fields(
-    node: Node<'_>,
-    source_bytes: &[u8],
-    type_parameter_names: &BTreeSet<String>,
-    diagnostics: &mut Vec<Diagnostic>,
-    declaration_name: Option<&str>,
-) -> Vec<Field> {
-    let mut fields = Vec::new();
-
-    for property_signature_node in named_children_of_kind(node, "property_signature") {
-        let source_name = property_signature_node
-            .child_by_field_name("name")
-            .map(|child_node| clean_member_name(text(child_node, source_bytes)))
-            .unwrap_or_default();
-        let type_reference = property_signature_node
-            .child_by_field_name("type")
-            .and_then(|child_node| named_children(child_node).into_iter().next())
-            .map(|child_node| {
-                type_parser::parse_type_reference(
-                    SupportedLanguage::TypeScript,
-                    child_node,
-                    source_bytes,
-                    type_parameter_names,
-                    diagnostics,
-                    declaration_name,
-                )
-            })
-            .unwrap_or_else(|| type_parser::unknown_type(property_signature_node, source_bytes));
-        fields.push(Field {
-            name: source_name.clone(),
-            source_name,
-            optional: text(property_signature_node, source_bytes).contains('?'),
-            span: span(property_signature_node),
-            annotations: extract_decorator_annotations(property_signature_node, source_bytes),
-            type_reference,
-        });
-    }
-
-    for unsupported_member_node in children(node)
-        .into_iter()
-        .filter(|child_node| child_node.is_named() && child_node.kind() != "property_signature")
-    {
-        diagnostics.push(Diagnostic::warning(
-            "typescript.interface.member_ignored",
-            format!(
-                "Unsupported interface member `{}` was ignored.",
-                unsupported_member_node.kind()
-            ),
-            Some(span(unsupported_member_node)),
-            declaration_name,
-        ));
-    }
-
     fields
 }

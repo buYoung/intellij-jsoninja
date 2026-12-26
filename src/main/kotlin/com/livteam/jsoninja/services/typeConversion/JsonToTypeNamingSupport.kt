@@ -1,13 +1,33 @@
 package com.livteam.jsoninja.services.typeConversion
 
 import com.livteam.jsoninja.model.SupportedLanguage
-import java.util.Locale
 import com.livteam.jsoninja.services.typeConversion.languages.TypeLanguageRegistry
+import java.util.Locale
 
 object JsonToTypeNamingSupport {
     private val invalidIdentifierCharacters = Regex("[^A-Za-z0-9]+")
     private val camelCaseBoundary = Regex("([a-z0-9])([A-Z])")
     private val leadingDigits = Regex("^[0-9]+")
+
+    internal class NameAllocator(
+        private val key: (String) -> String = { it },
+        usedNames: Set<String> = emptySet(),
+    ) {
+        private val usedKeys = usedNames.mapTo(HashSet(), key)
+        private val nextSuffix = HashMap<String, Int>()
+
+        fun allocate(baseName: String): String {
+            val baseKey = key(baseName)
+            if (usedKeys.add(baseKey)) return baseName
+            var suffix = nextSuffix[baseKey] ?: 2
+            var candidate: String
+            do {
+                candidate = "$baseName${suffix++}"
+            } while (!usedKeys.add(key(candidate)))
+            nextSuffix[baseKey] = suffix
+            return candidate
+        }
+    }
 
     fun toFieldName(
         rawName: String,
@@ -16,9 +36,12 @@ object JsonToTypeNamingSupport {
         usedNames: Set<String> = emptySet(),
     ): String {
         val words = splitWords(rawName).ifEmpty { listOf("value") }
-        val normalizedName = applyNamingConvention(words, namingConvention).sanitizeIdentifier("value")
-        val escapedName = escapeReservedWord(normalizedName, language, suffix = "Value")
-        return deduplicateName(escapedName, usedNames)
+        val convention = language.getSupportedNamingConvention(namingConvention)
+        val normalizedName = applyNamingConvention(words, convention).sanitizeIdentifier("value")
+        val policy = TypeLanguageRegistry.forLanguage(language).policy
+        val escapedName = policy.escapeFieldName(normalizedName, suffix = "Value")
+        if (usedNames.isEmpty()) return escapedName
+        return NameAllocator(policy::fieldNameKey, usedNames).allocate(escapedName)
     }
 
     fun toTypeName(rawName: String): String {
@@ -56,7 +79,7 @@ object JsonToTypeNamingSupport {
             .replace(invalidIdentifierCharacters, " ")
         return withSpaces
             .trim()
-            .split(Regex("\\s+"))
+            .split(' ')
             .filter(String::isNotBlank)
             .map { it.lowercase(Locale.ENGLISH) }
     }
@@ -78,28 +101,5 @@ object JsonToTypeNamingSupport {
     private fun String.sanitizeIdentifier(fallback: String): String {
         val withoutLeadingDigits = replace(leadingDigits, "")
         return withoutLeadingDigits.ifBlank { fallback }
-    }
-
-    private fun escapeReservedWord(
-        candidate: String,
-        language: SupportedLanguage,
-        suffix: String,
-    ): String {
-        return TypeLanguageRegistry.forLanguage(language).policy.escapeFieldName(candidate, suffix)
-    }
-
-    private fun deduplicateName(
-        baseName: String,
-        usedNames: Set<String>,
-    ): String {
-        if (baseName !in usedNames) {
-            return baseName
-        }
-
-        var suffixIndex = 2
-        while ("$baseName$suffixIndex" in usedNames) {
-            suffixIndex++
-        }
-        return "$baseName$suffixIndex"
     }
 }

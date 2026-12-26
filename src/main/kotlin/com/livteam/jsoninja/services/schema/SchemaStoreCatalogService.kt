@@ -9,6 +9,8 @@ import com.livteam.jsoninja.services.JsonObjectMapperService
 import com.livteam.jsoninja.ui.dialog.generateJson.schema.SchemaStoreCatalogItem
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -37,13 +39,15 @@ class SchemaStoreCatalogService : Disposable {
             getCachedCatalogOrNull()?.let { return@withLock it }
 
             val catalogText = withContext(Dispatchers.IO) {
-                fetchCatalogText()
+                val context = currentCoroutineContext()
+                JsonHttpConnection.fetchSchema(SCHEMA_STORE_CATALOG_URL) { context.ensureActive() }.text
             }
             val parsedItems = withContext(Dispatchers.Default) {
-                parseCatalog(catalogText)
+                val context = currentCoroutineContext()
+                parseCatalog(catalogText) { context.ensureActive() }
             }
             if (parsedItems.isEmpty()) {
-                throw IOException("SchemaStore catalog has no valid entries.")
+                throw IOException(LocalizationBundle.message("dialog.generate.json.schema.store.unavailable"))
             }
 
             cachedCatalog = CachedCatalog(
@@ -58,28 +62,7 @@ class SchemaStoreCatalogService : Disposable {
         cachedCatalog = null
     }
 
-    private fun fetchCatalogText(): String {
-        return JsonHttpConnection.withConnection(SCHEMA_STORE_CATALOG_URL) { connection ->
-            connection.requestMethod = "GET"
-            connection.connectTimeout = 10_000
-            connection.readTimeout = 15_000
-            connection.instanceFollowRedirects = true
-            connection.setRequestProperty("Accept", "application/schema+json, application/json;q=0.9, */*;q=0.8")
-
-            val responseCode = connection.responseCode
-            if (responseCode !in 200..299) {
-                connection.errorStream?.use {
-                    throw IOException(LocalizationBundle.message("dialog.generate.json.schema.url.http.status", responseCode))
-                }
-                throw IOException(LocalizationBundle.message("dialog.generate.json.schema.url.http.status", responseCode))
-            }
-            connection.inputStream.bufferedReader().use { reader ->
-                reader.readText()
-            }
-        }
-    }
-
-    private fun parseCatalog(catalogText: String): List<SchemaStoreCatalogItem> {
+    private fun parseCatalog(catalogText: String, checkCancellation: () -> Unit): List<SchemaStoreCatalogItem> {
         val objectMapper = service<JsonObjectMapperService>().objectMapper
         val rootNode = objectMapper.readTree(catalogText)
         val schemasNode = rootNode?.path("schemas") ?: return emptyList()
@@ -89,6 +72,7 @@ class SchemaStoreCatalogService : Disposable {
 
         val itemsByUrl = linkedMapOf<String, SchemaStoreCatalogItem>()
         for (schemaNode in schemasNode) {
+            checkCancellation()
             val schemaName = schemaNode.path("name").asText("").trim()
             val schemaUrl = schemaNode.path("url").asText("").trim()
             if (schemaName.isBlank() || schemaUrl.isBlank()) {

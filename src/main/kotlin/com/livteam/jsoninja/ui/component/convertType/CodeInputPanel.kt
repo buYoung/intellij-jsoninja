@@ -3,6 +3,7 @@ package com.livteam.jsoninja.ui.component.convertType
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.colors.EditorColorsListener
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.event.DocumentEvent
@@ -29,7 +30,7 @@ class CodeInputPanel(
     private var editorField: EditorTextField? = null
     private var currentFileExtension: String = "txt"
     private var currentPlaceholderText: String = ""
-    private var onTextChanged: ((String) -> Unit)? = null
+    private var onTextChanged: (() -> Unit)? = null
     @Volatile
     private var isDisposed = false
 
@@ -59,11 +60,14 @@ class CodeInputPanel(
         setEditorTextAndRefreshCodeFolding(project, editorField, text)
     }
 
+    val inputDocument: Document
+        get() = checkNotNull(editorField).document
+
     fun getText(): String = editorField?.text.orEmpty()
 
     fun getPreferredFocusedComponent(): JComponent = editorField ?: this
 
-    fun setOnTextChanged(callback: (String) -> Unit) {
+    fun setOnTextChanged(callback: () -> Unit) {
         onTextChanged = callback
     }
 
@@ -96,7 +100,7 @@ class CodeInputPanel(
         ).also { createdEditorField ->
             createdEditorField.addDocumentListener(object : DocumentListener {
                 override fun documentChanged(event: DocumentEvent) {
-                    onTextChanged?.invoke(createdEditorField.text)
+                    onTextChanged?.invoke()
                 }
             })
         }
