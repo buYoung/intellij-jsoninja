@@ -8,6 +8,7 @@ internal interface TypeLanguagePolicy {
     val objectDeclarationKind: TypeDeclarationKind
     val reservedFieldNames: Set<String>
     fun escapeDeclarationName(candidate: String): String = candidate
+    fun fieldNameKey(candidate: String): String = candidate
     fun escapeFieldName(candidate: String, suffix: String): String =
         if (candidate in reservedFieldNames) candidate + suffix else candidate
     fun escapeLiteralCharacter(character: Char): String? = null

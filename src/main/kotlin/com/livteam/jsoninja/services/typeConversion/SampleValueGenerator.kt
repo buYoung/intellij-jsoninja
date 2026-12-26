@@ -18,6 +18,21 @@ class SampleValueGenerator(
         }
 
         val normalizedFieldName = fieldName.lowercase(Locale.ENGLISH)
+        when (primitiveKind) {
+            TypePrimitiveKind.BOOLEAN -> return defaultPrimitiveValue(normalizedFieldName, primitiveKind)
+            TypePrimitiveKind.INTEGER, TypePrimitiveKind.NUMBER, TypePrimitiveKind.DECIMAL -> {
+                val value = when {
+                    normalizedFieldName.endsWith("id") -> Random.nextInt(1, 10_000)
+                    "age" in normalizedFieldName -> Random.nextInt(18, 70)
+                    else -> return defaultPrimitiveValue(fieldName, primitiveKind)
+                }
+                return if (primitiveKind == TypePrimitiveKind.DECIMAL) value.toDouble() else value
+            }
+            TypePrimitiveKind.STRING -> return realisticString(fieldName, normalizedFieldName)
+        }
+    }
+
+    private fun realisticString(fieldName: String, normalizedFieldName: String): String {
         return when {
             "email" in normalizedFieldName -> faker.internet().emailAddress()
             "name" in normalizedFieldName -> faker.name().fullName()
@@ -26,10 +41,7 @@ class SampleValueGenerator(
             "country" in normalizedFieldName -> faker.address().country()
             "street" in normalizedFieldName || "address" in normalizedFieldName -> faker.address().streetAddress()
             "url" in normalizedFieldName || "uri" in normalizedFieldName -> faker.internet().url()
-            normalizedFieldName == "id" || normalizedFieldName.endsWith("id") -> Random.nextInt(1, 10_000)
-            "age" in normalizedFieldName -> Random.nextInt(18, 70)
-            normalizedFieldName.startsWith("is") || normalizedFieldName.startsWith("has") || normalizedFieldName.startsWith("can") -> true
-            else -> defaultPrimitiveValue(fieldName, primitiveKind)
+            else -> fieldName.replaceFirstChar(Char::lowercase)
         }
     }
 

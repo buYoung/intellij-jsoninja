@@ -3,12 +3,13 @@
   "npm": false,
   "git": {
     "commitMessage": "chore: release v${version}",
+    "commitArgs": ["--only", "--", "CHANGELOG.md", "gradle.properties"],
     "requireBranch": "main",
+    "tagMatch": "v[0-9]*",
     "tagName": "v${version}",
     "tagAnnotation": "Release v${version}"
   },
   "hooks": {
-    "after:bump": "node scripts/update-changelog-with-codex.cjs ${latestTag} ${version}",
-    "before:git:commit": "git add CHANGELOG.md gradle.properties"
+    "after:bump": "node scripts/update-changelog-with-codex.cjs --release ${version}"
   }
 }

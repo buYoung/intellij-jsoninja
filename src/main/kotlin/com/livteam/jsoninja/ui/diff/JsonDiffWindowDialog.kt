@@ -13,11 +13,12 @@ import javax.swing.JComponent
 class JsonDiffWindowDialog(
     project: Project,
     diffRequest: DiffRequest,
-    private val onClosed: () -> Unit
+    private val onClosed: (JsonDiffWindowDialog) -> Unit
 ) : DialogWrapper(project) {
 
     private val panelDisposable = Disposer.newDisposable()
     private val diffRequestPanel = DiffManager.getInstance().createRequestPanel(project, panelDisposable, null as Window?)
+    private var shown = false
     private var disposedAlready = false
 
     init {
@@ -44,6 +45,7 @@ class JsonDiffWindowDialog(
 
     fun showOrFocus() {
         if (!isOpen()) {
+            shown = true
             show()
             return
         }
@@ -53,14 +55,14 @@ class JsonDiffWindowDialog(
     }
 
     fun isOpen(): Boolean {
-        return window?.isShowing == true
+        return shown && !disposedAlready
     }
 
     override fun dispose() {
         if (!disposedAlready) {
             disposedAlready = true
             Disposer.dispose(panelDisposable)
-            onClosed()
+            onClosed(this)
         }
         super.dispose()
     }

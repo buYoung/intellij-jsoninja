@@ -1,26 +1,26 @@
 package com.livteam.jsoninja.ui.dialog.generateJson
 
 import com.intellij.openapi.components.Service
-import com.livteam.jsoninja.ui.dialog.generateJson.model.JsonGenerationConfig
 import com.livteam.jsoninja.ui.dialog.generateJson.model.JsonGenerationMode
+import com.livteam.jsoninja.ui.dialog.generateJson.schema.SchemaDraft
 
 @Service(Service.Level.PROJECT)
 class GenerateJsonSessionService {
     var lastGenerationMode: JsonGenerationMode = JsonGenerationMode.RANDOM
         private set
 
-    var lastSchemaConfig: JsonGenerationConfig = JsonGenerationConfig(generationMode = JsonGenerationMode.SCHEMA)
+    var lastSchemaDraft: SchemaDraft? = null
         private set
 
-    var lastSchemaUrlText: String = ""
-        private set
+    private var dialogSequence = 0L
 
-    fun rememberGenerationMode(mode: JsonGenerationMode) {
+    // A newer dialog owns the draft even if the user eventually cancels it.
+    fun beginDialog(): Long = ++dialogSequence
+
+    fun isCurrentDialog(sequence: Long): Boolean = sequence == dialogSequence
+
+    fun rememberSession(mode: JsonGenerationMode, schemaDraft: SchemaDraft) {
         lastGenerationMode = mode
-    }
-
-    fun rememberSchemaState(config: JsonGenerationConfig, schemaUrlText: String) {
-        lastSchemaConfig = config.copy(generationMode = JsonGenerationMode.SCHEMA)
-        lastSchemaUrlText = schemaUrlText
+        lastSchemaDraft = schemaDraft
     }
 }

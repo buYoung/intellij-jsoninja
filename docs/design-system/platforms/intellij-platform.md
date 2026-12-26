@@ -7,10 +7,10 @@
 | 항목 | 저장소 설정 | 근거 |
 | --- | --- | --- |
 | 개발 대상 제품/버전 | `IC`, `2024.3` | [gradle.properties](../../../gradle.properties) |
-| 선언한 IDE 빌드 범위 | `243`부터 `263.*`까지 | [gradle.properties](../../../gradle.properties), [빌드 설정](../../../build.gradle.kts#L263) |
-| IntelliJ Platform Gradle Plugin | `2.11.0` | [버전 카탈로그](../../../gradle/libs.versions.toml#L15) |
-| Kotlin | `2.4.0` | [버전 카탈로그](../../../gradle/libs.versions.toml#L16) |
-| 프로젝트 JVM 도구 체인 | `jvmToolchain(17)` | [빌드 설정](../../../build.gradle.kts#L81) |
+| 선언한 IDE 빌드 범위 | `243`부터, 상한 없음 (`untilBuild` 미지정) | [gradle.properties](../../../gradle.properties), [빌드 설정](../../../build.gradle.kts) |
+| IntelliJ Platform Gradle Plugin | `2.20.1` | [버전 카탈로그](../../../gradle/libs.versions.toml) |
+| Kotlin JVM 플러그인 | `2.4.21`, 언어 및 API 버전 `2.0` | [버전 카탈로그](../../../gradle/libs.versions.toml), [빌드 설정](../../../build.gradle.kts) |
+| 프로젝트 JVM 도구 체인 | `jvmToolchain(21)` | [빌드 설정](../../../build.gradle.kts) |
 
 JVM 도구 체인과 실제 IDE의 부트 런타임은 다르다. 선언한 지원 범위는 모든 IDE·운영체제에서 실행 검증을 마쳤다는 의미가 아니다. 이번 테스트의 범위는 [검증 기록](../governance.md)을 따른다.
 
@@ -32,7 +32,7 @@ JVM 도구 체인과 실제 IDE의 부트 런타임은 다르다. 선언한 지�
 | 보조 설명 표현 | `UIUtil.getContextHelpForeground`, UI DSL 설명 | 테마의 의미를 따름 |
 | 생성 진입점 아이콘 | `JsoninjaIcons.getGenerateIcon(project)` | 사용자의 기존 아이콘 팩 선택 경로 유지 |
 
-아이콘 근거는 [JsoninjaIcons](../../../src/main/kotlin/com/livteam/jsoninja/icons/JsoninjaIcons.kt#L97)와 [생성 액션](../../../src/main/kotlin/com/livteam/jsoninja/actions/GenerateRandomJsonAction.kt#L140)이다. 다이얼로그를 맞추기 위해 별도 웹 아이콘 집합을 들여오거나 기존 SVG를 이모지로 바꾸지 않는다.
+아이콘 근거는 [JsoninjaIcons](../../../src/main/kotlin/com/livteam/jsoninja/icons/JsoninjaIcons.kt#L97)와 [생성 액션](../../../src/main/kotlin/com/livteam/jsoninja/actions/GenerateRandomJsonAction.kt)이다. 다이얼로그를 맞추기 위해 별도 웹 아이콘 집합을 들여오거나 기존 SVG를 이모지로 바꾸지 않는다.
 
 ## 입력, 확대, 테마
 

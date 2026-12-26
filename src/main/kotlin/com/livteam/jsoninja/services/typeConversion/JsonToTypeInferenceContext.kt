@@ -2,7 +2,9 @@ package com.livteam.jsoninja.services.typeConversion
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ArrayNode
+import com.fasterxml.jackson.databind.node.JsonNodeType
 import com.fasterxml.jackson.databind.node.ObjectNode
+import com.livteam.jsoninja.LocalizationBundle
 import com.livteam.jsoninja.model.SupportedLanguage
 import com.livteam.jsoninja.model.typeConversion.JsonToTypeConversionResult
 import com.livteam.jsoninja.model.typeConversion.TypeConversionWarning
@@ -12,7 +14,6 @@ import com.livteam.jsoninja.model.typeConversion.TypeField
 import com.livteam.jsoninja.model.typeConversion.TypePrimitiveKind
 import com.livteam.jsoninja.model.typeConversion.TypeReference
 import com.livteam.jsoninja.services.typeConversion.languages.TypeLanguageRegistry
-import java.util.LinkedHashMap
 
 class JsonToTypeInferenceContext(
     private val language: SupportedLanguage,
@@ -20,23 +21,18 @@ class JsonToTypeInferenceContext(
 ) {
     private val languagePolicy = TypeLanguageRegistry.forLanguage(language).policy
     private val warnings = mutableListOf<TypeConversionWarning>()
-    private val declarationsByName = LinkedHashMap<String, TypeDeclaration>()
-    private val signatureToDeclarationName = HashMap<String, String>()
-    private val declarationNamesByPath = HashMap<SourcePathNode, String>()
-    private val usedDeclarationNames = HashSet<String>()
+    private var hasIntegerRangeWarning = false
+    private val declarations = mutableListOf<TypeDeclaration>()
+    private val declarationNamesByFields = HashMap<List<TypeField>, String>()
+    private val declarationNames = JsonToTypeNamingSupport.NameAllocator()
 
     fun infer(jsonNode: JsonNode): JsonToTypeConversionResult {
-        val rootTypeName = declarationName(options.rootTypeName)
-        usedDeclarationNames += rootTypeName
-        val rootTypeReference = inferType(
-            jsonNode = jsonNode,
-            suggestedTypeName = rootTypeName,
-            depth = 0,
-            forceDeclarationName = true,
-            sourcePath = SourcePathNode.ROOT,
+        val rootTypeName = declarationNames.allocate(
+            languagePolicy.escapeDeclarationName(JsonToTypeNamingSupport.toTypeName(options.rootTypeName)),
         )
+        val rootTypeReference = inferSamples(listOf(jsonNode), rootTypeName, depth = 0)
         if (!jsonNode.isObject) {
-            declarationsByName[rootTypeName] = TypeDeclaration(
+            declarations += TypeDeclaration(
                 name = rootTypeName,
                 declarationKind = TypeDeclarationKind.TYPE_ALIAS,
                 aliasedTypeReference = rootTypeReference,
@@ -46,653 +42,190 @@ class JsonToTypeInferenceContext(
         return JsonToTypeConversionResult(
             sourceCode = "",
             warnings = warnings.toList(),
-            declarations = declarationsByName.values.toList(),
+            declarations = declarations.toList(),
         )
     }
 
-    private fun inferType(
-        jsonNode: JsonNode,
-        suggestedTypeName: String,
+    // Batch each path once, even for heterogeneous arrays. Only complete, immutable shapes may be shared.
+    private fun inferSamples(
+        samples: Iterable<JsonNode>,
+        parentTypeName: String,
         depth: Int,
-        forceDeclarationName: Boolean = false,
-        sourcePath: SourcePathNode,
+        fieldName: String? = null,
     ): TypeReference {
-        if (depth >= options.maximumDepth) {
-            warnings += TypeConversionWarning(
-                "Maximum type inference depth ${options.maximumDepth} reached near $suggestedTypeName.",
-            )
-            return TypeReference.AnyValue
-        }
+        // Avoid tokenizing primitive keys just to compute an unused declaration name.
+        fun typeName() = if (fieldName == null) parentTypeName else
+            JsonToTypeNamingSupport.buildNestedTypeName(parentTypeName, fieldName)
 
-        inferPrimitiveOrNull(jsonNode)?.let { return it }
-
-        return when {
-            jsonNode.isArray -> inferArrayType(
-                arrayNode = jsonNode as ArrayNode,
-                suggestedTypeName = suggestedTypeName,
-                depth = depth,
-                sourcePath = sourcePath,
-            )
-
-            jsonNode.isObject -> inferSingleObjectType(
-                objectNode = jsonNode as ObjectNode,
-                suggestedTypeName = suggestedTypeName,
-                depth = depth,
-                forceDeclarationName = forceDeclarationName,
-                sourcePath = sourcePath,
-            )
-
-            else -> TypeReference.AnyValue
-        }
-    }
-
-    private fun inferArrayType(
-        arrayNode: ArrayNode,
-        suggestedTypeName: String,
-        depth: Int,
-        sourcePath: SourcePathNode,
-    ): TypeReference {
-        val size = arrayNode.size()
-        if (size == 0) {
-            return EMPTY_LIST_REFERENCE
-        }
-
+        val kinds = linkedSetOf<JsonNodeType>()
+        var objects: MutableList<ObjectNode>? = null
+        var arrays: MutableList<ArrayNode>? = null
+        var numberType: TypeReference? = null
         var hasNull = false
-        var nonNullCount = 0
-        var allObjects = true
-        for (index in 0 until size) {
-            val element = arrayNode.get(index)
-            if (element.isNull) {
+        for (sample in samples) {
+            if (sample.isNull) {
                 hasNull = true
-            } else {
-                nonNullCount++
-                if (!element.isObject) {
-                    allObjects = false
-                }
+                continue
             }
-        }
-
-        if (nonNullCount == 0) {
-            return NULL_LIST_REFERENCE
-        }
-
-        val elementType = if (allObjects) {
-            val elementTypeName = JsonToTypeNamingSupport.buildNestedTypeName(
-                parentTypeName = suggestedTypeName,
-                fieldSourceName = "items",
-            )
-            if (depth + 1 >= options.maximumDepth) {
+            if (depth >= options.maximumDepth) {
                 warnings += TypeConversionWarning(
-                    "Maximum type inference depth ${options.maximumDepth} reached near $elementTypeName.",
+                    "Maximum type inference depth ${options.maximumDepth} reached near ${typeName()}.",
                 )
-                TypeReference.AnyValue
-            } else {
-                val objectNodes = ArrayList<ObjectNode>(nonNullCount)
-                for (index in 0 until size) {
-                    val element = arrayNode.get(index)
-                    if (!element.isNull) {
-                        objectNodes.add(element as ObjectNode)
-                    }
-                }
-                inferObjectType(
-                    objectNodes = objectNodes,
-                    suggestedTypeName = elementTypeName,
-                    depth = depth + 1,
-                    sourcePath = SourcePathNode(sourcePath, ARRAY_SEGMENT),
-                )
+                return TypeReference.AnyValue
             }
-        } else {
-            var cachedElementTypeName: String? = null
-            var cachedArrayPath: SourcePathNode? = null
-            var mergedTypeReference: TypeReference? = null
-
-            for (index in 0 until size) {
-                val elementNode = arrayNode.get(index)
-                if (elementNode.isNull) continue
-
-                val inferredElementType = if (depth + 1 < options.maximumDepth) {
-                    inferPrimitiveOrNull(elementNode) ?: run {
-                        val elementTypeName = cachedElementTypeName ?: JsonToTypeNamingSupport.buildNestedTypeName(
-                            parentTypeName = suggestedTypeName,
-                            fieldSourceName = "items",
-                        ).also { cachedElementTypeName = it }
-                        val arrayPath = cachedArrayPath ?: SourcePathNode(sourcePath, ARRAY_SEGMENT).also {
-                            cachedArrayPath = it
-                        }
-                        inferType(
-                            jsonNode = elementNode,
-                            suggestedTypeName = elementTypeName,
-                            depth = depth + 1,
-                            sourcePath = arrayPath,
-                        )
-                    }
-                } else {
-                    val elementTypeName = cachedElementTypeName ?: JsonToTypeNamingSupport.buildNestedTypeName(
-                        parentTypeName = suggestedTypeName,
-                        fieldSourceName = "items",
-                    ).also { cachedElementTypeName = it }
-                    val arrayPath = cachedArrayPath ?: SourcePathNode(sourcePath, ARRAY_SEGMENT).also {
-                        cachedArrayPath = it
-                    }
-                    inferType(
-                        jsonNode = elementNode,
-                        suggestedTypeName = elementTypeName,
-                        depth = depth + 1,
-                        sourcePath = arrayPath,
-                    )
+            kinds += sample.nodeType
+            when (sample) {
+                is ObjectNode -> {
+                    if (objects == null) objects = ArrayList()
+                    objects.add(sample)
                 }
-
-                mergedTypeReference = mergeFoldedType(mergedTypeReference, inferredElementType)
-            }
-            mergedTypeReference ?: TypeReference.AnyValue
-        }
-
-        val finalElementType = if (hasNull) {
-            mergeWithNull(elementType)
-        } else {
-            elementType
-        }
-
-        return TypeReference.ListReference(finalElementType)
-    }
-
-    /**
-     * Folds multiple non-empty [ArrayNode] values collected for the same object field across an array of objects,
-     * batching nested object elements into a single [inferObjectType] pass instead of re-merging per element.
-     */
-    private fun inferBatchedNonEmptyArrays(
-        arrayNodes: List<ArrayNode>,
-        suggestedTypeName: String,
-        depth: Int,
-        sourcePath: SourcePathNode,
-    ): TypeReference {
-        var hasNullElement = false
-        var totalNonNullElements = 0
-        var allNonNullAreObjects = true
-
-        for (arrayIndex in arrayNodes.indices) {
-            val arrayNode = arrayNodes[arrayIndex]
-            for (elementIndex in 0 until arrayNode.size()) {
-                val element = arrayNode.get(elementIndex)
-                if (element.isNull) {
-                    hasNullElement = true
-                } else {
-                    totalNonNullElements++
-                    if (!element.isObject) {
-                        allNonNullAreObjects = false
-                    }
+                is ArrayNode -> {
+                    if (arrays == null) arrays = ArrayList()
+                    arrays.add(sample)
                 }
+                else -> if (sample.isNumber) numberType = mergeNumberType(numberType, inferNumberType(sample))
             }
         }
 
-        if (totalNonNullElements == 0) {
-            return NULL_LIST_REFERENCE
-        }
-
-        val elementType = if (allNonNullAreObjects && depth + 1 < options.maximumDepth) {
-            val elementTypeName = JsonToTypeNamingSupport.buildNestedTypeName(
-                parentTypeName = suggestedTypeName,
-                fieldSourceName = "items",
-            )
-            val objectElements = ArrayList<ObjectNode>(totalNonNullElements)
-            for (arrayIndex in arrayNodes.indices) {
-                val arrayNode = arrayNodes[arrayIndex]
-                for (elementIndex in 0 until arrayNode.size()) {
-                    val element = arrayNode.get(elementIndex)
-                    if (!element.isNull) {
-                        objectElements.add(element as ObjectNode)
-                    }
+        var merged: TypeReference? = null
+        for (kind in kinds) {
+            val type = when (kind) {
+                JsonNodeType.OBJECT -> inferObjectType(checkNotNull(objects), typeName(), depth)
+                JsonNodeType.ARRAY -> {
+                    // Empty arrays have no element observations, unlike arrays containing null or mixed values.
+                    val elements = checkNotNull(arrays).asSequence().flatMap { it.asSequence() }
+                    TypeReference.ListReference(inferSamples(elements.asIterable(), typeName(), depth + 1, "items"))
                 }
+                JsonNodeType.NUMBER -> checkNotNull(numberType)
+                JsonNodeType.STRING -> PRIMITIVE_STRING
+                JsonNodeType.BOOLEAN -> PRIMITIVE_BOOLEAN
+                else -> TypeReference.AnyValue
             }
-            inferObjectType(
-                objectNodes = objectElements,
-                suggestedTypeName = elementTypeName,
-                depth = depth + 1,
-                sourcePath = SourcePathNode(sourcePath, ARRAY_SEGMENT),
-            )
-        } else {
-            var cachedElementTypeName: String? = null
-            var cachedArrayPath: SourcePathNode? = null
-            var mergedElementType: TypeReference? = null
-
-            for (arrayIndex in arrayNodes.indices) {
-                val arrayNode = arrayNodes[arrayIndex]
-                for (elementIndex in 0 until arrayNode.size()) {
-                    val element = arrayNode.get(elementIndex)
-                    if (element.isNull) continue
-
-                    val inferredElementType = if (depth + 1 < options.maximumDepth) {
-                        inferPrimitiveOrNull(element) ?: run {
-                            val elementTypeName = cachedElementTypeName ?: JsonToTypeNamingSupport.buildNestedTypeName(
-                                parentTypeName = suggestedTypeName,
-                                fieldSourceName = "items",
-                            ).also { cachedElementTypeName = it }
-                            val arrayPath = cachedArrayPath ?: SourcePathNode(sourcePath, ARRAY_SEGMENT).also {
-                                cachedArrayPath = it
-                            }
-                            inferType(
-                                jsonNode = element,
-                                suggestedTypeName = elementTypeName,
-                                depth = depth + 1,
-                                sourcePath = arrayPath,
-                            )
-                        }
-                    } else {
-                        val elementTypeName = cachedElementTypeName ?: JsonToTypeNamingSupport.buildNestedTypeName(
-                            parentTypeName = suggestedTypeName,
-                            fieldSourceName = "items",
-                        ).also { cachedElementTypeName = it }
-                        val arrayPath = cachedArrayPath ?: SourcePathNode(sourcePath, ARRAY_SEGMENT).also {
-                            cachedArrayPath = it
-                        }
-                        inferType(
-                            jsonNode = element,
-                            suggestedTypeName = elementTypeName,
-                            depth = depth + 1,
-                            sourcePath = arrayPath,
-                        )
-                    }
-
-                    mergedElementType = mergeFoldedType(mergedElementType, inferredElementType)
-                }
-            }
-            mergedElementType ?: TypeReference.AnyValue
+            merged = if (merged == null) type else mergeTypes(merged, type)
         }
-
-        val finalElementType = if (hasNullElement) mergeWithNull(elementType) else elementType
-        return TypeReference.ListReference(finalElementType)
-    }
-
-    private fun inferSingleObjectType(
-        objectNode: ObjectNode,
-        suggestedTypeName: String,
-        depth: Int,
-        forceDeclarationName: Boolean = false,
-        sourcePath: SourcePathNode,
-    ): TypeReference {
-        val fieldCount = objectNode.size()
-        val usedFieldNames = HashSet<String>(fieldCount * 2 + 1)
-        val inferredFields = ArrayList<TypeField>(fieldCount)
-
-        val fieldsIterator = objectNode.properties().iterator()
-        while (fieldsIterator.hasNext()) {
-            val entry = fieldsIterator.next()
-            val fieldSourceName = entry.key
-            val fieldValue = entry.value
-
-            val fieldTypeReference = if (depth + 1 < options.maximumDepth) {
-                inferPrimitiveOrNull(fieldValue) ?: run {
-                    val fieldTypeName = JsonToTypeNamingSupport.buildNestedTypeName(suggestedTypeName, fieldSourceName)
-                    inferType(
-                        jsonNode = fieldValue,
-                        suggestedTypeName = fieldTypeName,
-                        depth = depth + 1,
-                        sourcePath = SourcePathNode(sourcePath, "field:$fieldSourceName"),
-                    )
-                }
-            } else {
-                val fieldTypeName = JsonToTypeNamingSupport.buildNestedTypeName(suggestedTypeName, fieldSourceName)
-                inferType(
-                    jsonNode = fieldValue,
-                    suggestedTypeName = fieldTypeName,
-                    depth = depth + 1,
-                    sourcePath = SourcePathNode(sourcePath, "field:$fieldSourceName"),
-                )
-            }
-
-            val normalizedFieldName = JsonToTypeNamingSupport.toFieldName(
-                rawName = fieldSourceName,
-                namingConvention = options.namingConvention,
-                language = language,
-                usedNames = usedFieldNames,
-            )
-            usedFieldNames += normalizedFieldName
-
-            inferredFields.add(
-                TypeField(
-                    name = normalizedFieldName,
-                    typeReference = fieldTypeReference,
-                    isOptional = false,
-                    sourceName = fieldSourceName,
-                ),
-            )
-        }
-
-        inferredFields.sortBy(TypeField::name)
-        return finalizeObjectDeclaration(
-            inferredFields = inferredFields,
-            suggestedTypeName = suggestedTypeName,
-            forceDeclarationName = forceDeclarationName,
-            sourcePath = sourcePath,
-        )
+        if (merged == null) return if (hasNull) NULL_PLACEHOLDER else TypeReference.AnyValue
+        return if (hasNull) mergeTypes(merged, NULL_PLACEHOLDER) else merged
     }
 
     private fun inferObjectType(
         objectNodes: List<ObjectNode>,
         suggestedTypeName: String,
         depth: Int,
-        forceDeclarationName: Boolean = false,
-        sourcePath: SourcePathNode,
     ): TypeReference {
-        if (objectNodes.size == 1) {
-            return inferSingleObjectType(
-                objectNode = objectNodes[0],
-                suggestedTypeName = suggestedTypeName,
-                depth = depth,
-                forceDeclarationName = forceDeclarationName,
-                sourcePath = sourcePath,
+        val fieldNames = JsonToTypeNamingSupport.NameAllocator(languagePolicy::fieldNameKey)
+        val inferredFields = ArrayList<TypeField>(objectNodes.first().size())
+
+        fun addField(sourceName: String, type: TypeReference, isOptional: Boolean) {
+            val name = if (language.usesOriginalJsonFieldNames) sourceName else fieldNames.allocate(
+                JsonToTypeNamingSupport.toFieldName(sourceName, options.namingConvention, language),
             )
-        }
-
-        val fieldSourceNames = LinkedHashMap<String, MutableList<JsonNode>>()
-        for (nodeIndex in objectNodes.indices) {
-            val fieldsIterator = objectNodes[nodeIndex].properties().iterator()
-            while (fieldsIterator.hasNext()) {
-                val entry = fieldsIterator.next()
-                fieldSourceNames.getOrPut(entry.key) { ArrayList() }.add(entry.value)
-            }
-        }
-
-        val usedFieldNames = HashSet<String>(fieldSourceNames.size * 2 + 1)
-        val inferredFields = ArrayList<TypeField>(fieldSourceNames.size)
-
-        for ((fieldSourceName, fieldValues) in fieldSourceNames) {
-            val finalMergedTypeReference = inferFieldValuesType(
-                fieldSourceName = fieldSourceName,
-                fieldValues = fieldValues,
-                suggestedTypeName = suggestedTypeName,
-                depth = depth,
-                parentSourcePath = sourcePath,
-            )
-
-            val normalizedFieldName = JsonToTypeNamingSupport.toFieldName(
-                rawName = fieldSourceName,
-                namingConvention = options.namingConvention,
-                language = language,
-                usedNames = usedFieldNames,
-            )
-            usedFieldNames += normalizedFieldName
-
-            val isOptional = fieldValues.size < objectNodes.size
             inferredFields.add(
                 TypeField(
-                    name = normalizedFieldName,
-                    typeReference = if (isOptional) {
-                        mergeWithNull(finalMergedTypeReference)
-                    } else {
-                        finalMergedTypeReference
-                    },
+                    name = name,
+                    typeReference = if (isOptional) mergeTypes(type, NULL_PLACEHOLDER) else type,
                     isOptional = isOptional,
-                    sourceName = fieldSourceName,
+                    sourceName = sourceName,
                 ),
             )
         }
 
-        inferredFields.sortBy(TypeField::name)
-        return finalizeObjectDeclaration(
-            inferredFields = inferredFields,
-            suggestedTypeName = suggestedTypeName,
-            forceDeclarationName = forceDeclarationName,
-            sourcePath = sourcePath,
-        )
-    }
-
-    private fun inferFieldValuesType(
-        fieldSourceName: String,
-        fieldValues: List<JsonNode>,
-        suggestedTypeName: String,
-        depth: Int,
-        parentSourcePath: SourcePathNode,
-    ): TypeReference {
-        val nextDepth = depth + 1
-        if (nextDepth < options.maximumDepth) {
-            var hasNull = false
-            var objectCount = 0
-            var nonEmptyArrayCount = 0
-            var hasEmptyArray = false
-            var hasNonNullPrimitiveOrOther = false
-
-            for (index in fieldValues.indices) {
-                val value = fieldValues[index]
-                when {
-                    value.isNull -> hasNull = true
-                    value.isObject -> objectCount++
-                    value.isArray -> {
-                        if (value.isEmpty) hasEmptyArray = true else nonEmptyArrayCount++
-                    }
-                    else -> hasNonNullPrimitiveOrOther = true
-                }
+        if (objectNodes.size == 1) {
+            for ((sourceName, value) in objectNodes.first().properties()) {
+                val primitive = if (depth + 1 < options.maximumDepth) inferPrimitiveOrNull(value) else null
+                val type = primitive ?: inferSamples(listOf(value), suggestedTypeName, depth + 1, sourceName)
+                addField(sourceName, type, isOptional = false)
             }
-
-            // Fast path 1: pure primitives / nulls — zero regexes, zero SourcePathNode allocations, zero TypeReference copies.
-            if (objectCount == 0 && nonEmptyArrayCount == 0 && !hasEmptyArray) {
-                var merged: TypeReference? = null
-                for (index in fieldValues.indices) {
-                    val inferred = inferPrimitiveOrNull(fieldValues[index]) ?: TypeReference.AnyValue
-                    merged = mergeFoldedType(merged, inferred)
-                }
-                return merged ?: TypeReference.AnyValue
-            }
-
-            // Fast path 2: all non-null values are ObjectNodes — batch into a single inferObjectType pass.
-            if (objectCount > 0 && nonEmptyArrayCount == 0 && !hasEmptyArray && !hasNonNullPrimitiveOrOther) {
-                val fieldTypeName = JsonToTypeNamingSupport.buildNestedTypeName(suggestedTypeName, fieldSourceName)
-                val childSourcePath = SourcePathNode(parentSourcePath, "field:$fieldSourceName")
-                val objectValues = ArrayList<ObjectNode>(objectCount)
-                for (index in fieldValues.indices) {
-                    val value = fieldValues[index]
-                    if (value.isObject) {
-                        objectValues.add(value as ObjectNode)
-                    }
-                }
-                val objectType = inferObjectType(
-                    objectNodes = objectValues,
-                    suggestedTypeName = fieldTypeName,
-                    depth = nextDepth,
-                    sourcePath = childSourcePath,
-                )
-                return if (hasNull) mergeWithNull(objectType) else objectType
-            }
-
-            // Fast path 3: all non-null values are non-empty ArrayNodes — batch array element folding.
-            if (nonEmptyArrayCount > 0 && objectCount == 0 && !hasEmptyArray && !hasNonNullPrimitiveOrOther) {
-                val fieldTypeName = JsonToTypeNamingSupport.buildNestedTypeName(suggestedTypeName, fieldSourceName)
-                val childSourcePath = SourcePathNode(parentSourcePath, "field:$fieldSourceName")
-                val arrayValues = ArrayList<ArrayNode>(nonEmptyArrayCount)
-                for (index in fieldValues.indices) {
-                    val value = fieldValues[index]
-                    if (value.isArray) {
-                        arrayValues.add(value as ArrayNode)
-                    }
-                }
-                val listType = inferBatchedNonEmptyArrays(
-                    arrayNodes = arrayValues,
-                    suggestedTypeName = fieldTypeName,
-                    depth = nextDepth,
-                    sourcePath = childSourcePath,
-                )
-                return if (hasNull) mergeWithNull(listType) else listType
-            }
-        }
-
-        // General mixed / empty-array / max-depth path (shares single childSourcePath & fieldTypeName across all values).
-        val fieldTypeName = JsonToTypeNamingSupport.buildNestedTypeName(suggestedTypeName, fieldSourceName)
-        val childSourcePath = SourcePathNode(parentSourcePath, "field:$fieldSourceName")
-        var mergedTypeReference: TypeReference? = null
-        for (index in fieldValues.indices) {
-            val inferredFieldType = inferType(
-                jsonNode = fieldValues[index],
-                suggestedTypeName = fieldTypeName,
-                depth = nextDepth,
-                sourcePath = childSourcePath,
-            )
-            mergedTypeReference = mergeFoldedType(mergedTypeReference, inferredFieldType)
-        }
-        return mergedTypeReference ?: TypeReference.AnyValue
-    }
-
-    private fun finalizeObjectDeclaration(
-        inferredFields: List<TypeField>,
-        suggestedTypeName: String,
-        forceDeclarationName: Boolean,
-        sourcePath: SourcePathNode,
-    ): TypeReference {
-        val signature = inferredFields.joinToString(prefix = "{", postfix = "}") {
-            "${it.sourceName.length}:${it.sourceName}:${it.name}:${JsonToTypeSupport.buildTypeSignature(it.typeReference)}:${it.isOptional}"
-        }
-        val previousName = declarationNamesByPath[sourcePath]
-        if (!forceDeclarationName && previousName == null) {
-            signatureToDeclarationName[signature]?.let {
-                declarationNamesByPath[sourcePath] = it
-                return TypeReference.Named(it)
-            }
-        }
-
-        val declarationName = if (previousName != null) {
-            previousName
-        } else if (forceDeclarationName) {
-            declarationName(suggestedTypeName)
         } else {
-            val baseName = declarationName(suggestedTypeName)
-            var candidate = baseName
-            var suffixIndex = 2
-            while (candidate in usedDeclarationNames) candidate = "$baseName${suffixIndex++}"
-            candidate
+            val fieldValues = linkedMapOf<String, MutableList<JsonNode>>()
+            for (node in objectNodes) {
+                for ((sourceName, value) in node.properties()) {
+                    fieldValues.getOrPut(sourceName) { ArrayList() }.add(value)
+                }
+            }
+            for ((sourceName, values) in fieldValues) {
+                val type = inferSamples(values, suggestedTypeName, depth + 1, sourceName)
+                addField(sourceName, type, isOptional = values.size < objectNodes.size)
+            }
         }
-        declarationNamesByPath[sourcePath] = declarationName
-        usedDeclarationNames += declarationName
-        signatureToDeclarationName.putIfAbsent(signature, declarationName)
-        val inferredDeclaration = TypeDeclaration(
+
+        inferredFields.sortBy(TypeField::name)
+        val declarationName = if (depth == 0) {
+            suggestedTypeName
+        } else {
+            declarationNamesByFields[inferredFields]?.let { return TypeReference.Named(it) }
+            declarationNames.allocate(languagePolicy.escapeDeclarationName(suggestedTypeName)).also {
+                declarationNamesByFields[inferredFields] = it
+            }
+        }
+        val declaration = TypeDeclaration(
             name = declarationName,
             declarationKind = languagePolicy.objectDeclarationKind,
             fields = inferredFields,
         )
-        val mergedDeclaration = declarationsByName[declarationName]?.let { existingDeclaration ->
-            existingDeclaration.copy(
-                fields = mergeDeclarationFields(
-                    existingFields = existingDeclaration.fields,
-                    incomingFields = inferredFields,
-                ),
-            )
-        } ?: inferredDeclaration
-        declarationsByName[declarationName] = languagePolicy.normalizeDeclaration(mergedDeclaration)
+        declarations += languagePolicy.normalizeDeclaration(declaration)
         return TypeReference.Named(declarationName)
     }
 
-    private fun inferPrimitiveOrNull(jsonNode: JsonNode): TypeReference? {
-        return when {
-            jsonNode.isNull -> NULL_PLACEHOLDER
-            jsonNode.isTextual -> PRIMITIVE_STRING
-            jsonNode.isBoolean -> PRIMITIVE_BOOLEAN
-            jsonNode.isIntegralNumber -> PRIMITIVE_INTEGER
-            jsonNode.isFloatingPointNumber || jsonNode.isBigDecimal -> PRIMITIVE_DECIMAL
-            jsonNode.isNumber -> PRIMITIVE_NUMBER
-            else -> null
-        }
+    private fun inferPrimitiveOrNull(jsonNode: JsonNode): TypeReference? = when {
+        jsonNode.isNull -> NULL_PLACEHOLDER
+        jsonNode.isTextual -> PRIMITIVE_STRING
+        jsonNode.isBoolean -> PRIMITIVE_BOOLEAN
+        jsonNode.isNumber -> inferNumberType(jsonNode)
+        else -> null
     }
 
-    private fun mergeFoldedType(current: TypeReference?, incoming: TypeReference): TypeReference {
-        if (current == null || current === incoming || current == incoming) {
-            return incoming
+    private fun inferNumberType(value: JsonNode): TypeReference {
+        if (!value.isIntegralNumber) return PRIMITIVE_DECIMAL
+        if (value.canConvertToInt()) return PRIMITIVE_INTEGER
+        val fitsLong = value.canConvertToLong()
+        when (language) {
+            SupportedLanguage.JAVA -> return if (fitsLong) JAVA_LONG else JAVA_BIG_INTEGER
+            SupportedLanguage.KOTLIN -> return if (fitsLong) PRIMITIVE_INTEGER else KOTLIN_BIG_INTEGER
+            SupportedLanguage.SCALA -> return if (fitsLong) PRIMITIVE_INTEGER else SCALA_BIG_INT
+            SupportedLanguage.PYTHON -> return PRIMITIVE_INTEGER
+            SupportedLanguage.GO -> if (fitsLong) return GO_INT64
+            SupportedLanguage.TYPESCRIPT, SupportedLanguage.JSDOC -> {
+                if (fitsLong && value.longValue() in -MAX_SAFE_INTEGER..MAX_SAFE_INTEGER) return PRIMITIVE_INTEGER
+            }
+            else -> if (fitsLong) return PRIMITIVE_INTEGER
         }
-        return JsonToTypeSupport.mergeTypeReferences(
-            current,
-            incoming,
+        if (!hasIntegerRangeWarning) {
+            warnings += TypeConversionWarning(LocalizationBundle.message("dialog.json.to.type.warning.integer.range"))
+            hasIntegerRangeWarning = true
+        }
+        return if (language == SupportedLanguage.GO) GO_INT64 else PRIMITIVE_INTEGER
+    }
+
+    private fun mergeNumberType(current: TypeReference?, incoming: TypeReference): TypeReference = when {
+        current == null || current == incoming -> incoming
+        current == PRIMITIVE_DECIMAL || incoming == PRIMITIVE_DECIMAL -> PRIMITIVE_NUMBER
+        current == PRIMITIVE_NUMBER || incoming == PRIMITIVE_NUMBER -> PRIMITIVE_NUMBER
+        current == PRIMITIVE_INTEGER -> incoming
+        incoming == PRIMITIVE_INTEGER -> current
+        current == JAVA_LONG -> incoming
+        else -> current
+    }
+
+    private fun mergeTypes(left: TypeReference, right: TypeReference): TypeReference =
+        JsonToTypeSupport.mergeTypeReferences(
+            left,
+            right,
             allowsNullableFields = options.allowsNullableFields,
             usesExperimentalGoUnionTypes = options.usesExperimentalGoUnionTypes,
         )
-    }
-
-    private fun mergeWithNull(typeReference: TypeReference): TypeReference {
-        return JsonToTypeSupport.mergeTypeReferences(
-            typeReference,
-            NULL_PLACEHOLDER,
-            allowsNullableFields = options.allowsNullableFields,
-            usesExperimentalGoUnionTypes = options.usesExperimentalGoUnionTypes,
-        )
-    }
-
-    private fun declarationName(candidate: String): String =
-        languagePolicy.escapeDeclarationName(JsonToTypeNamingSupport.toTypeName(candidate))
-
-    private fun mergeDeclarationFields(
-        existingFields: List<TypeField>,
-        incomingFields: List<TypeField>,
-    ): List<TypeField> {
-        val existingFieldsBySourceName = existingFields.associateBy(TypeField::sourceName)
-        val incomingFieldsBySourceName = incomingFields.associateBy(TypeField::sourceName)
-        val fieldSourceNames = existingFields.map(TypeField::sourceName) +
-            incomingFields.map(TypeField::sourceName).filterNot(existingFieldsBySourceName::containsKey)
-
-        val usedFieldNames = mutableSetOf<String>()
-        return fieldSourceNames.map { fieldSourceName ->
-            val existingField = existingFieldsBySourceName[fieldSourceName]
-            val incomingField = incomingFieldsBySourceName[fieldSourceName]
-
-            when {
-                existingField != null && incomingField != null -> existingField.copy(
-                    typeReference = JsonToTypeSupport.mergeTypeReferences(
-                        existingField.typeReference,
-                        incomingField.typeReference,
-                        allowsNullableFields = options.allowsNullableFields,
-                        usesExperimentalGoUnionTypes = options.usesExperimentalGoUnionTypes,
-                    ),
-                    isOptional = existingField.isOptional || incomingField.isOptional,
-                )
-                existingField != null -> existingField.copy(
-                    typeReference = mergeWithNull(existingField.typeReference),
-                    isOptional = true,
-                )
-                incomingField != null -> incomingField.copy(
-                    typeReference = mergeWithNull(incomingField.typeReference),
-                    isOptional = true,
-                )
-                else -> error("Cannot merge missing field `$fieldSourceName`.")
-            }
-        }.map { field ->
-            val name = JsonToTypeNamingSupport.toFieldName(field.sourceName, options.namingConvention, language, usedFieldNames)
-            usedFieldNames += name
-            field.copy(name = name)
-        }.sortedBy(TypeField::name)
-    }
-
-    private class SourcePathNode(
-        private val parent: SourcePathNode?,
-        private val segment: String,
-    ) {
-        private val cachedHashCode: Int = 31 * (parent?.cachedHashCode ?: 1) + segment.hashCode()
-
-        override fun hashCode(): Int = cachedHashCode
-
-        override fun equals(other: Any?): Boolean {
-            if (this === other) return true
-            if (other !is SourcePathNode) return false
-            if (cachedHashCode != other.cachedHashCode) return false
-            var left: SourcePathNode? = this
-            var right: SourcePathNode? = other
-            while (left != null && right != null) {
-                if (left === right) return true
-                if (left.cachedHashCode != right.cachedHashCode || left.segment != right.segment) return false
-                left = left.parent
-                right = right.parent
-            }
-            return left == null && right == null
-        }
-
-        companion object {
-            val ROOT = SourcePathNode(null, "")
-        }
-    }
 
     companion object {
-        private const val ARRAY_SEGMENT = "array"
+        private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
         private val PRIMITIVE_STRING = TypeReference.Primitive(TypePrimitiveKind.STRING)
         private val PRIMITIVE_BOOLEAN = TypeReference.Primitive(TypePrimitiveKind.BOOLEAN)
         private val PRIMITIVE_INTEGER = TypeReference.Primitive(TypePrimitiveKind.INTEGER)
         private val PRIMITIVE_DECIMAL = TypeReference.Primitive(TypePrimitiveKind.DECIMAL)
         private val PRIMITIVE_NUMBER = TypeReference.Primitive(TypePrimitiveKind.NUMBER)
+        private val JAVA_LONG = TypeReference.Named("Long")
+        private val JAVA_BIG_INTEGER = TypeReference.Named("BigInteger")
+        private val KOTLIN_BIG_INTEGER = TypeReference.Named("java.math.BigInteger")
+        private val SCALA_BIG_INT = TypeReference.Named("BigInt")
+        private val GO_INT64 = TypeReference.Named("int64")
         private val NULL_PLACEHOLDER = JsonToTypeSupport.nullPlaceholder()
-        private val EMPTY_LIST_REFERENCE = TypeReference.ListReference(TypeReference.AnyValue)
-        private val NULL_LIST_REFERENCE = TypeReference.ListReference(NULL_PLACEHOLDER)
     }
 }

@@ -2,13 +2,13 @@ package com.livteam.jsoninja.utils
 
 import com.intellij.json.JsonFileType
 import com.intellij.json.psi.*
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiFileFactory
 import com.intellij.util.LocalTimeCounter
 import com.livteam.jsoninja.model.JsonQueryType
-import com.livteam.jsoninja.services.PlaceholderMapping
 import com.livteam.jsoninja.services.TemplatePlaceholderSupport
 
 data class TemplatePathResult(
@@ -141,6 +141,24 @@ object JsonPathHelper {
         }
     }
 
+    internal fun getPathAtOffset(
+        file: JsonFile,
+        document: Document,
+        offset: Int,
+        queryType: JsonQueryType,
+        wildcardArrays: Boolean = false,
+    ): TemplatePathResult? {
+        if (offset !in 0 until document.textLength) return null
+        val text = document.immutableCharSequence
+        val template = if (TemplatePlaceholderSupport.containsPlaceholderOpen(text)) {
+            val fileType = file.fileType as? JsonFileType ?: JsonFileType.INSTANCE
+            resolveTemplateElement(text.toString(), offset, file.project, fileType)
+        } else null
+        val element = template?.first ?: file.findElementAt(offset) ?: return null
+        val path = if (wildcardArrays) getArrayWildcardPath(element, queryType) else getPath(element, queryType)
+        return TemplatePathResult(path ?: return null, template?.second == true)
+    }
+
     fun getPathFromTemplateText(
         documentText: String,
         offset: Int,
@@ -167,26 +185,29 @@ object JsonPathHelper {
         documentText: String,
         offset: Int,
         project: Project,
+        fileType: JsonFileType = JsonFileType.INSTANCE,
     ): Pair<PsiElement, Boolean>? {
         val result = TemplatePlaceholderSupport.extractAndReplaceValuePlaceholders(documentText)
         if (!result.isSuccessful || result.mappings.isEmpty()) return null
 
-        val mapping = result.mappings.find { offset in it.originalStartIndex until it.originalEndIndex }
-        val isInsidePlaceholder = mapping != null
-
-        val targetOffset = if (mapping != null) {
-            val sentinelIndex = result.replacedText.indexOf(mapping.sentinelToken)
-            if (sentinelIndex == -1) return null
-            sentinelIndex
-        } else {
-            mapOriginalOffsetToReplaced(offset, result.mappings) ?: return null
+        // Mappings are emitted in source order. Translate in one pass, including the quoted sentinel.
+        var targetOffset = offset
+        var isInsidePlaceholder = false
+        for (mapping in result.mappings) {
+            if (offset < mapping.originalStartIndex) break
+            if (offset < mapping.originalEndIndex) {
+                targetOffset += mapping.originalStartIndex - offset + 1
+                isInsidePlaceholder = true
+                break
+            }
+            targetOffset += mapping.sentinelToken.length + 2 - (mapping.originalEndIndex - mapping.originalStartIndex)
         }
 
         if (targetOffset < 0 || targetOffset >= result.replacedText.length) return null
 
         val psiFile = PsiFileFactory.getInstance(project).createFileFromText(
-            "template_tooltip.json",
-            JsonFileType.INSTANCE,
+            "template_tooltip.${fileType.defaultExtension}",
+            fileType,
             result.replacedText,
             LocalTimeCounter.currentTime(),
             false
@@ -194,18 +215,6 @@ object JsonPathHelper {
 
         val element = psiFile.findElementAt(targetOffset) ?: return null
         return element to isInsidePlaceholder
-    }
-
-    private fun mapOriginalOffsetToReplaced(offset: Int, mappings: List<PlaceholderMapping>): Int? {
-        var adjustedOffset = offset
-        for (mapping in mappings.sortedBy { it.originalStartIndex }) {
-            if (offset < mapping.originalStartIndex) break
-            if (offset in mapping.originalStartIndex until mapping.originalEndIndex) return null
-            val originalLength = mapping.originalEndIndex - mapping.originalStartIndex
-            val replacementLength = mapping.sentinelToken.length + 2 // +2 for quotes
-            adjustedOffset += (replacementLength - originalLength)
-        }
-        return adjustedOffset
     }
 
     private fun needsQuotes(name: String): Boolean {

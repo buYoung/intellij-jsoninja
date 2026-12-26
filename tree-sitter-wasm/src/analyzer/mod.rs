@@ -68,6 +68,9 @@ pub(crate) fn collect_syntax_diagnostics(
     root_node: Node<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    if !root_node.has_error() {
+        return;
+    }
     walk_nodes(root_node, &mut |node| {
         if node.is_error() {
             diagnostics.push(Diagnostic::error(

@@ -24,6 +24,7 @@ class JsonSchemaValidationService(private val project: Project) : Disposable {
         ObjectMapper()
             .registerModule(KotlinModule.Builder().build())
             .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .apply {
                 configure(JsonReadFeature.ALLOW_JAVA_COMMENTS.mappedFeature(), false)
                 configure(JsonReadFeature.ALLOW_TRAILING_COMMA.mappedFeature(), false)

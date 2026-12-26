@@ -8,8 +8,8 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.components.Service
-import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.wm.ToolWindow
@@ -35,11 +35,16 @@ class OnboardingService(
 
     fun maybeShowWelcomeDialogOnStartup() {
         if (ApplicationManager.getApplication().isUnitTestMode) return
-        if (project.isDisposed || isOnboardingSeen()) return
+        if (project.isDisposed) return
         if (!WELCOME_DIALOG_GUARD.compareAndSet(false, true)) return
 
         try {
-            markOnboardingSeen()
+            val onboardingState = OnboardingStateService.getInstance()
+            if (!onboardingState.shouldShowWelcomeNotification) return
+            if (PropertiesComponent.getInstance(project).getBoolean(ONBOARDING_SEEN_KEY, false)) {
+                onboardingState.markWelcomeDialogSeen()
+                return
+            }
             NotificationGroupManager.getInstance()
                 .getNotificationGroup(NOTIFICATION_GROUP_ID)
                 .createNotification(
@@ -62,6 +67,7 @@ class OnboardingService(
                     }
                 )
                 .notify(project)
+            onboardingState.markWelcomeNotificationSent()
         } finally {
             WELCOME_DIALOG_GUARD.set(false)
         }
@@ -70,7 +76,7 @@ class OnboardingService(
     fun startTutorial() {
         if (project.isDisposed) return
 
-        coroutineScope.launch(Dispatchers.EDT) {
+        coroutineScope.launch(Dispatchers.EDT + ModalityState.nonModal().asContextElement()) {
             if (project.isDisposed) return@launch
 
             val toolWindow = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID) ?: return@launch
@@ -83,7 +89,8 @@ class OnboardingService(
 
     fun openSettings() {
         if (project.isDisposed) return
-        ShowSettingsUtil.getInstance().showSettingsDialog(project, JsoninjaSettingsConfigurable::class.java)
+        OnboardingStateService.getInstance().markWelcomeDialogSeen()
+        JsoninjaSettingsConfigurable.show(project)
     }
 
     private fun openTutorialDialog(toolWindow: ToolWindow) {
@@ -98,6 +105,7 @@ class OnboardingService(
             tutorialDialog = null
         }
         tutorialDialog?.open()
+        OnboardingStateService.getInstance().markWelcomeDialogSeen()
     }
 
     private fun resolvePanelView(toolWindow: ToolWindow): JComponent? {
@@ -123,23 +131,6 @@ class OnboardingService(
             if (found != null) return found
         }
         return null
-    }
-
-    private fun isOnboardingSeen(): Boolean {
-        val onboardingState = OnboardingStateService.getInstance()
-        if (onboardingState.isWelcomeDialogSeen) return true
-
-        if (PropertiesComponent.getInstance(project).getBoolean(ONBOARDING_SEEN_KEY, false)) {
-            onboardingState.markWelcomeDialogSeen()
-            return true
-        }
-
-        return false
-    }
-
-    private fun markOnboardingSeen() {
-        OnboardingStateService.getInstance().markWelcomeDialogSeen()
-        PropertiesComponent.getInstance(project).setValue(ONBOARDING_SEEN_KEY, true)
     }
 
     override fun dispose() {

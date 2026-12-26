@@ -6,6 +6,8 @@ import com.livteam.jsoninja.services.typeConversion.JsonToTypeLiteralSupport
 import com.livteam.jsoninja.services.typeConversion.languages.TypeLanguageRenderer
 
 internal class PythonTypeRenderer : TypeLanguageRenderer {
+    private val fieldIdentifier = Regex("[A-Za-z_][A-Za-z0-9_]*")
+
     override fun formatWarning(message: String): String = "# Warning: ${message.replace('\n', ' ').replace('\r', ' ')}"
     override fun collectImports(declarations: List<TypeDeclaration>, options: JsonToTypeConversionOptions) = "from typing import Any, NotRequired, TypedDict"
 
@@ -28,7 +30,7 @@ internal class PythonTypeRenderer : TypeLanguageRenderer {
 
     override fun renderDeclaration(declaration: TypeDeclaration, options: JsonToTypeConversionOptions): String {
         if (declaration.declarationKind == TypeDeclarationKind.TYPE_ALIAS) return "${declaration.name} = ${renderType(declaration.aliasedTypeReference ?: TypeReference.AnyValue)}"
-        val isClassForm = declaration.fields.all { it.sourceName.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")) && it.sourceName !in PythonTypePolicy.reservedFieldNames && !it.sourceName.startsWith("__") }
+        val isClassForm = declaration.fields.all { it.sourceName.matches(fieldIdentifier) && it.sourceName !in PythonTypePolicy.reservedFieldNames && !it.sourceName.startsWith("__") }
         fun fieldType(field: TypeField): String = renderType(field.typeReference).let { if (field.isOptional) "NotRequired[$it]" else it }
         if (isClassForm) {
             val body = declaration.fields.joinToString("\n") { "    ${it.sourceName}: ${fieldType(it)}" }.ifEmpty { "    pass" }

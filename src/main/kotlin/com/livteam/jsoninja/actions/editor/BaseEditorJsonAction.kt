@@ -36,6 +36,7 @@ abstract class BaseEditorJsonAction : DumbAwareAction() {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         val editor = e.getData(CommonDataKeys.EDITOR) ?: return
+        if (project.isDisposed || !editor.canTransform()) return
         val document = editor.document
         val service = project.getService(JsonFormatterService::class.java)
         val jobService = project.service<EditorJsonActionJobService>()
@@ -76,10 +77,13 @@ abstract class BaseEditorJsonAction : DumbAwareAction() {
                 }
 
                 withContext(Dispatchers.EDT) {
-                    if (project.isDisposed || editor.isDisposed) return@withContext
-                    if (!jobService.isCurrentJob(document, processingJob)) {
-                        return@withContext
-                    }
+                    if (project.isDisposed || !editor.canTransform()) return@withContext
+                    if (!jobService.isCurrentJob(document, processingJob)) return@withContext
+                    if (document.modificationStamp != documentModificationStamp) return@withContext
+                    if (hasSelection != selectionModel.hasSelection() ||
+                        (hasSelection && (selectionStart != selectionModel.selectionStart ||
+                            selectionEnd != selectionModel.selectionEnd))
+                    ) return@withContext
 
                     when (result) {
                         EditorActionResult.InvalidJson -> {
@@ -93,13 +97,10 @@ abstract class BaseEditorJsonAction : DumbAwareAction() {
 
                         is EditorActionResult.Success -> {
                             if (result.text == inputText) return@withContext
-                            if (document.modificationStamp != documentModificationStamp) return@withContext
-                            if (hasSelection != selectionModel.hasSelection() ||
-                                (hasSelection && (selectionStart != selectionModel.selectionStart ||
-                                    selectionEnd != selectionModel.selectionEnd))
-                            ) return@withContext
-
                             WriteCommandAction.runWriteCommandAction(project, getCommandName(), null, {
+                                if (!editor.canTransform() || document.modificationStamp != documentModificationStamp) {
+                                    return@runWriteCommandAction
+                                }
                                 if (hasSelection) {
                                     document.replaceString(selectionStart, selectionEnd, result.text)
                                 } else {
@@ -120,8 +121,10 @@ abstract class BaseEditorJsonAction : DumbAwareAction() {
     override fun update(e: AnActionEvent) {
         val editor = e.getData(CommonDataKeys.EDITOR)
         val project = e.project
-        e.presentation.isEnabledAndVisible = editor != null && project != null
+        e.presentation.isEnabledAndVisible = project != null && !project.isDisposed && editor?.canTransform() == true
     }
+
+    private fun Editor.canTransform(): Boolean = !isDisposed && !isViewer && document.isWritable
 
     override fun getActionUpdateThread(): ActionUpdateThread {
         return ActionUpdateThread.BGT

@@ -5,15 +5,34 @@ use crate::ir::{PrimitiveKind, TypeReference};
 use crate::source::{named_children, span, text, text_owned};
 use super::{list_type, named_type, nullable_type, primitive_type, unknown_type_with_message};
 
+pub(super) fn sized_number(node: Node<'_>, source: &[u8]) -> Option<PrimitiveKind> {
+    let mut cursor = node.walk();
+    let mut words = node.children(&mut cursor)
+        .filter(|n| !n.is_extra() && n.kind() != "type_qualifier")
+        .map(|n| text(n, source))
+        .collect::<Vec<_>>();
+    // Sign and size specifiers may precede or follow the base type.
+    words.sort_unstable();
+    if words.as_slice() == ["double", "long"] { return Some(PrimitiveKind::Decimal); }
+    if let Some(sign) = words.iter().position(|word| matches!(*word, "signed" | "unsigned")) {
+        words.remove(sign);
+        if words.is_empty() || words.as_slice() == ["char"] { return Some(PrimitiveKind::Integer); }
+    }
+    match words.as_slice() {
+        ["int"] | ["short"] | ["int", "short"] | ["long"] | ["int", "long"] |
+        ["long", "long"] | ["int", "long", "long"] => Some(PrimitiveKind::Integer),
+        _ => None,
+    }
+}
+
 pub(crate) fn parse(node: Node<'_>, source: &[u8], _: &BTreeSet<String>, diagnostics: &mut Vec<Diagnostic>, owner: Option<&str>) -> TypeReference {
     let raw = text(node, source).trim();
     let primitive = match raw {
         "bool" | "_Bool" => Some(PrimitiveKind::Boolean),
-        "float" | "double" | "long double" => Some(PrimitiveKind::Decimal),
-        "char" | "signed char" | "unsigned char" | "short" | "short int" | "unsigned short" | "unsigned short int" |
-        "int" | "signed" | "signed int" | "unsigned" | "unsigned int" | "long" | "long int" | "unsigned long" | "unsigned long int" |
-        "long long" | "long long int" | "unsigned long long" | "unsigned long long int" | "size_t" | "ptrdiff_t" |
+        "float" | "double" => Some(PrimitiveKind::Decimal),
+        "char" | "int" | "short" | "long" | "signed" | "unsigned" | "size_t" | "ptrdiff_t" |
         "int8_t" | "int16_t" | "int32_t" | "int64_t" | "uint8_t" | "uint16_t" | "uint32_t" | "uint64_t" => Some(PrimitiveKind::Integer),
+        _ if node.kind() == "sized_type_specifier" => sized_number(node, source),
         _ => None,
     };
     if let Some(kind) = primitive { return primitive_type(kind, span(node)); }

@@ -429,7 +429,16 @@ internal object RandomJsonKeyCatalog {
             fileSizeBytes compressedSizeBytes uncompressedSizeBytes attachmentSizeBytes
         """)
         fields(RandomJsonKeyCategory.FILE, RandomJsonValueRule.Generated(RandomJsonValueKind.FILE_PATH), """
-            filePath relativePath absolutePath directoryPath
+            filePath
+        """)
+        fields(RandomJsonKeyCategory.FILE, RandomJsonValueRule.Generated(RandomJsonValueKind.RELATIVE_PATH), """
+            relativePath
+        """)
+        fields(RandomJsonKeyCategory.FILE, RandomJsonValueRule.Generated(RandomJsonValueKind.FILE_PATH), """
+            absolutePath
+        """)
+        fields(RandomJsonKeyCategory.FILE, RandomJsonValueRule.Generated(RandomJsonValueKind.DIRECTORY_PATH), """
+            directoryPath
         """)
 
         // MEDIA

@@ -4,8 +4,11 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
+import com.livteam.jsoninja.LocalizationBundle
+import com.livteam.jsoninja.model.SupportedLanguage
 import com.livteam.jsoninja.model.typeConversion.TypeDeclaration
 import com.livteam.jsoninja.model.typeConversion.TypeDeclarationKind
+import com.livteam.jsoninja.model.typeConversion.TypeField
 import com.livteam.jsoninja.model.typeConversion.TypeReference
 import com.livteam.jsoninja.ui.dialog.generateJson.model.SchemaPropertyGenerationMode
 import java.util.IdentityHashMap
@@ -18,122 +21,133 @@ class TypeToJsonDocumentBuilder(
         declarations: List<TypeDeclaration>,
         options: TypeToJsonGenerationOptions,
         rootTypeName: String? = null,
-    ): JsonNode = buildDocument(declarations, options, rootTypeName, null)
+    ): JsonNode = buildDocument(declarations, options, rootTypeName, TypeToJsonGenerationScope())
 
     fun buildCommentedDocument(
         declarations: List<TypeDeclaration>,
         options: TypeToJsonGenerationOptions,
         rootTypeName: String?,
+    ): String = buildCommentedDocument(declarations, options, rootTypeName, TypeToJsonGenerationScope())
+
+    internal fun buildCommentedDocument(
+        declarations: List<TypeDeclaration>,
+        options: TypeToJsonGenerationOptions,
+        rootTypeName: String?,
+        scope: TypeToJsonGenerationScope,
     ): String {
         val optionalFields = IdentityHashMap<ObjectNode, MutableSet<String>>()
         val document = buildDocument(
             declarations,
             options.copy(propertyGenerationMode = SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL),
             rootTypeName,
+            scope,
         ) { node, name -> optionalFields.getOrPut(node) { mutableSetOf() }.add(name) }
-        return TypeToJsonCommentRenderer(objectMapper).render(document, optionalFields, options.formatState)
+        return TypeToJsonCommentRenderer(objectMapper).render(document, optionalFields, options.formatState, scope)
     }
 
-    private fun buildDocument(
+    internal fun buildDocument(
         declarations: List<TypeDeclaration>,
         options: TypeToJsonGenerationOptions,
         rootTypeName: String?,
-        onOptionalField: ((ObjectNode, String) -> Unit)?,
+        scope: TypeToJsonGenerationScope,
+        onOptionalField: ((ObjectNode, String) -> Unit)? = null,
     ): JsonNode {
-        val declarationsByName = declarations.associateBy(TypeDeclaration::name)
-        val rootDeclaration = selectRootDeclaration(
-            declarations = declarations,
-            declarationsByName = declarationsByName,
-            rootTypeName = rootTypeName,
+        val declarationsByName = declarations.groupBy {
+            scope.visit(0)
+            it.name
+        }.mapValues { (_, group) -> resolveDeclaration(group, scope) }
+        val root = rootTypeName?.let(declarationsByName::get) ?: selectRootDeclaration(declarationsByName.values, scope)
+        fun buildSingleDocument() = nodeGenerator.generateNodeWithOptionalFields(
+            TypeReference.Named(root.name), declarationsByName, options, onOptionalField = onOptionalField, scope = scope,
         )
+
         val outputCount = options.outputCount.coerceIn(1, 100)
-        val rootDocument = buildSingleDocument(rootDeclaration, declarationsByName, options, onOptionalField)
+        val first = buildSingleDocument()
+        if (outputCount == 1) return first
 
-        if (outputCount <= 1) {
-            return rootDocument
+        // Keep array roots flat by appending generated elements into the same array.
+        val result = if (first is ArrayNode) first else objectMapper.createArrayNode().add(first)
+        repeat(outputCount - 1) {
+            val next = buildSingleDocument()
+            if (first is ArrayNode && next is ArrayNode) result.addAll(next) else result.add(next)
         }
+        return result
+    }
 
-        if (rootDocument is ArrayNode) {
-            val mergedArrayNode = objectMapper.createArrayNode()
-            mergedArrayNode.addAll(rootDocument)
+    private fun resolveDeclaration(group: List<TypeDeclaration>, scope: TypeToJsonGenerationScope): TypeDeclaration {
+        val first = group.first()
+        if (group.size == 1) return first
 
-            // Keep array roots flat by appending generated elements into the same array.
-            repeat(outputCount - 1) {
-                val generatedDocument = buildSingleDocument(rootDeclaration, declarationsByName, options, onOptionalField)
-                if (generatedDocument is ArrayNode) {
-                    mergedArrayNode.addAll(generatedDocument)
-                } else {
-                    mergedArrayNode.add(generatedDocument)
+        if (scope.language == null || scope.language == SupportedLanguage.C) {
+            // A C typedef like `typedef struct R R;` names the tag, not another object.
+            val concrete = group.filterNot {
+                it.declarationKind == TypeDeclarationKind.TYPE_ALIAS &&
+                    (it.aliasedTypeReference as? TypeReference.Named)?.name == it.name
+            }.singleOrNull()
+            if (concrete != null && concrete.declarationKind in setOf(TypeDeclarationKind.STRUCT, TypeDeclarationKind.ENUM)) {
+                return concrete
+            }
+        }
+        if ((scope.language == null || scope.language == SupportedLanguage.TYPESCRIPT) &&
+            group.all { it.declarationKind == TypeDeclarationKind.INTERFACE && it.typeParameters == first.typeParameters }
+        ) {
+            val fields = linkedMapOf<String, TypeField>()
+            group.forEach { declaration ->
+                declaration.fields.forEach { field ->
+                    scope.visit(0)
+                    val previous = fields.put(field.name, field)
+                    if (previous != null && previous != field) conflictingDeclaration(first.name)
                 }
             }
-            return mergedArrayNode
+            return first.copy(
+                fields = fields.values.toList(),
+                superTypeNames = group.flatMap { it.superTypeNames }.distinct(),
+                superTypes = group.flatMap { it.superTypes },
+            )
         }
-
-        val arrayNode = objectMapper.createArrayNode()
-        arrayNode.add(rootDocument)
-        repeat(outputCount - 1) {
-            arrayNode.add(buildSingleDocument(rootDeclaration, declarationsByName, options, onOptionalField))
-        }
-        return arrayNode
+        conflictingDeclaration(first.name)
     }
 
-    private fun buildSingleDocument(
-        rootDeclaration: TypeDeclaration,
-        declarationsByName: Map<String, TypeDeclaration>,
-        options: TypeToJsonGenerationOptions,
-        onOptionalField: ((ObjectNode, String) -> Unit)?,
-    ): JsonNode {
-        val rootTypeReference = rootDeclaration.aliasedTypeReference ?: TypeReference.Named(rootDeclaration.name)
-        return nodeGenerator.generateNodeWithOptionalFields(rootTypeReference, declarationsByName, options, onOptionalField = onOptionalField)
-    }
+    private fun conflictingDeclaration(name: String): Nothing =
+        error(LocalizationBundle.message("validation.type.to.json.declaration.conflict", name))
 
     private fun selectRootDeclaration(
-        declarations: List<TypeDeclaration>,
-        declarationsByName: Map<String, TypeDeclaration>,
-        rootTypeName: String?,
+        declarations: Collection<TypeDeclaration>,
+        scope: TypeToJsonGenerationScope,
     ): TypeDeclaration {
-        rootTypeName?.let(declarationsByName::get)?.let { return it }
-
-        declarations.firstOrNull(::isContainerAliasDeclaration)?.let { return it }
-        selectUniqueUnreferencedDeclaration(declarations)?.let { return it }
-        return declarations.firstOrNull() ?: error("No type declarations found.")
-    }
-
-    private fun selectUniqueUnreferencedDeclaration(declarations: List<TypeDeclaration>): TypeDeclaration? {
-        val referencedTypeNames = declarations.flatMap(::collectReferencedTypeNames).toSet()
-        val rootCandidates = declarations.filter { it.name !in referencedTypeNames }
-        return rootCandidates.singleOrNull()
-    }
-
-    private fun collectReferencedTypeNames(declaration: TypeDeclaration): List<String> {
-        return declaration.superTypeNames +
-            declaration.fields.flatMap { collectReferencedTypeNames(it.typeReference) } +
-            declaration.aliasedTypeReference?.let(::collectReferencedTypeNames).orEmpty()
-    }
-
-    private fun collectReferencedTypeNames(typeReference: TypeReference): List<String> {
-        return when (typeReference) {
-            TypeReference.AnyValue -> emptyList()
-            is TypeReference.InlineObject -> typeReference.fields.flatMap { collectReferencedTypeNames(it.typeReference) }
-            is TypeReference.ListReference -> collectReferencedTypeNames(typeReference.elementType)
-            is TypeReference.MapReference -> {
-                collectReferencedTypeNames(typeReference.keyType) + collectReferencedTypeNames(typeReference.valueType)
+        val referenced = mutableSetOf<String>()
+        declarations.forEach { declaration ->
+            fun record(name: String) {
+                if (name != declaration.name) referenced.add(name)
             }
-            is TypeReference.Named -> listOf(typeReference.name)
-            is TypeReference.Nullable -> collectReferencedTypeNames(typeReference.wrappedType)
-            is TypeReference.Primitive -> emptyList()
-            is TypeReference.Union -> typeReference.members.flatMap(::collectReferencedTypeNames)
+            fun collect(reference: TypeReference, depth: Int) {
+                scope.visit(depth)
+                when (reference) {
+                    TypeReference.AnyValue, is TypeReference.Primitive -> Unit
+                    is TypeReference.Named -> {
+                        if (!reference.isTypeParameter) record(reference.name)
+                        reference.typeArguments.forEach { collect(it, depth + 1) }
+                    }
+                    is TypeReference.InlineObject -> reference.fields.forEach { collect(it.typeReference, depth + 1) }
+                    is TypeReference.ListReference -> collect(reference.elementType, depth + 1)
+                    is TypeReference.MapReference -> {
+                        collect(reference.keyType, depth + 1)
+                        collect(reference.valueType, depth + 1)
+                    }
+                    is TypeReference.Nullable -> collect(reference.wrappedType, depth + 1)
+                    is TypeReference.Union -> reference.members.forEach { collect(it, depth + 1) }
+                }
+            }
+            if (declaration.superTypes.isNotEmpty()) declaration.superTypes.forEach { collect(it, 0) }
+            else declaration.superTypeNames.forEach(::record)
+            declaration.fields.forEach { collect(it.typeReference, 0) }
+            declaration.aliasedTypeReference?.let { collect(it, 0) }
         }
-    }
-
-    private fun isContainerAliasDeclaration(declaration: TypeDeclaration): Boolean {
-        if (declaration.declarationKind != TypeDeclarationKind.TYPE_ALIAS) {
-            return false
-        }
-
-        return when (declaration.aliasedTypeReference) {
-            is TypeReference.ListReference, is TypeReference.MapReference -> true
-            else -> false
-        }
+        val candidates = declarations.filter { it.name !in referenced }.ifEmpty { declarations }
+        return candidates.firstOrNull {
+            it.declarationKind == TypeDeclarationKind.TYPE_ALIAS &&
+                (it.aliasedTypeReference is TypeReference.ListReference || it.aliasedTypeReference is TypeReference.MapReference ||
+                    it.aliasedTypeReference.isTypeScriptRecord)
+        } ?: candidates.firstOrNull() ?: error("No type declarations found.")
     }
 }

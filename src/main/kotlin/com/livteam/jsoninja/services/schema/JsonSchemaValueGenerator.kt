@@ -1,7 +1,6 @@
 package com.livteam.jsoninja.services.schema
 
 import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.BooleanNode
 import com.fasterxml.jackson.databind.node.BigIntegerNode
 import com.fasterxml.jackson.databind.node.DecimalNode
@@ -11,15 +10,17 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.databind.node.TextNode
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
-import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
+import com.livteam.jsoninja.LocalizationBundle
 import com.livteam.jsoninja.ui.dialog.generateJson.model.SchemaPropertyGenerationMode
-import kotlinx.coroutines.CancellationException
+import com.networknt.schema.Schema
 import net.datafaker.Faker
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
-import kotlin.math.max
+import java.util.IdentityHashMap
+import java.util.regex.PatternSyntaxException
 import kotlin.random.Random
 
 @Service(Service.Level.PROJECT)
@@ -31,280 +32,384 @@ class JsonSchemaValueGenerator(private val project: Project) {
 
     fun generateValue(
         constraint: JsonSchemaConstraint,
-        schemaPropertyGenerationMode: SchemaPropertyGenerationMode = SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL
-    ): JsonNode {
-        resolvePresetValue(constraint.schemaNode)?.let { return it.deepCopy() }
+        schemaPropertyGenerationMode: SchemaPropertyGenerationMode = SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL,
+        checkCancellation: () -> Unit = { ProgressManager.checkCanceled() }
+    ): JsonNode = Generation(
+        schemaPropertyGenerationMode == SchemaPropertyGenerationMode.REQUIRED_ONLY,
+        checkCancellation
+    ).generate(constraint)
 
-        val effectiveSchemaPropertyGenerationMode = when (schemaPropertyGenerationMode) {
-            SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL_COMMENTED -> SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL
-            else -> schemaPropertyGenerationMode
+    // A project service can generate several documents concurrently. Keep all counters and compiled subschemas local.
+    private inner class Generation(val requiredOnly: Boolean, val checkCancellation: () -> Unit) {
+        private val compiled = IdentityHashMap<JsonNode, Schema>()
+        val propertyPatterns = mutableMapOf<String, Regex>()
+        private var remainingNodes = 100_000
+        private var remainingCharacters = 10_000_000
+
+        fun checkSize(pointer: String, nodes: Int = 0, characters: Int = 0) {
+            checkCancellation()
+            if (nodes > remainingNodes || characters > remainingCharacters) {
+                throw JsonSchemaGenerationException(LocalizationBundle.message("dialog.generate.json.schema.too.large"), pointer)
+            }
         }
 
-        return when (constraint) {
-            is BooleanLiteralSchemaConstraint -> generateBooleanLiteral(constraint)
-            is ObjectSchemaConstraint -> generateObjectValue(constraint, effectiveSchemaPropertyGenerationMode)
-            is ArraySchemaConstraint -> generateArrayValue(constraint, effectiveSchemaPropertyGenerationMode)
+        fun consume(pointer: String, nodes: Int = 0, characters: Int = 0) {
+            checkSize(pointer, nodes, characters)
+            remainingNodes -= nodes
+            remainingCharacters -= characters
+        }
+
+        fun accountPreset(value: JsonNode, pointer: String) {
+            consume(pointer, nodes = 1, characters = if (value.isValueNode) value.asText().length else 0)
+            if (value.isObject) {
+                for ((key, child) in value.properties()) {
+                    consume(pointer, characters = key.length)
+                    accountPreset(child, pointer)
+                }
+            } else if (value.isArray) {
+                for (child in value) accountPreset(child, pointer)
+            }
+        }
+
+        fun matches(schema: JsonNode, value: JsonNode): Boolean {
+            checkCancellation()
+            if (schema.isBoolean) return schema.booleanValue()
+            if (schema.isEmpty) return true
+            val validator = compiled[schema] ?: validationService.compileSchema(schema).also {
+                if (compiled.size < 256) compiled[schema] = it
+            }
+            return validationService.validateInstance(validator, value).isValid
+        }
+    }
+
+    private fun unsatisfied(pointer: String): Nothing = throw JsonSchemaGenerationException(
+        LocalizationBundle.message("dialog.generate.json.error.generic"), pointer
+    )
+
+    // Only an unsatisfiable candidate is recoverable. Cancellation and platform failures must escape.
+    private inline fun <T> attempt(block: () -> T): T? = try {
+        block()
+    } catch (_: JsonSchemaGenerationException) {
+        null
+    } catch (_: PatternSyntaxException) {
+        null
+    }
+
+    private fun Generation.generate(
+        constraint: JsonSchemaConstraint,
+        preferred: JsonNode? = null,
+        accept: (JsonNode) -> Boolean = { true }
+    ): JsonNode {
+        val schema = constraint.schemaNode
+        val pointer = constraint.jsonPointer
+        checkSize(pointer, nodes = 1)
+        val fixed = schema.has("const") || schema.path("enum").isArray
+        val preset = when {
+            schema.has("const") -> schema.path("const").takeIf { accept(it) && matches(schema, it) }
+            fixed -> schema.path("enum").firstOrNull {
+                checkCancellation()
+                accept(it) && matches(schema, it)
+            }
+            preferred != null && accept(preferred) && matches(schema, preferred) -> preferred
+            schema.hasNonNull("default") && accept(schema.path("default")) && matches(schema, schema.path("default")) ->
+                schema.path("default")
+            else -> schema.path("examples").takeIf { it.isArray }?.firstOrNull {
+                checkCancellation()
+                accept(it) && matches(schema, it)
+            }
+        }
+        if (fixed && preset == null) unsatisfied(pointer)
+        // const/enum are assertions; object defaults and examples are only hints for the selected fields.
+        if (preset != null && (fixed || !requiredOnly || !preset.isContainerNode)) {
+            accountPreset(preset, pointer)
+            return preset.deepCopy()
+        }
+        if (constraint !is CompositeSchemaConstraint) consume(pointer, nodes = 1)
+        val value: JsonNode = when (constraint) {
+            is AnySchemaConstraint, is BooleanLiteralSchemaConstraint -> {
+                if (constraint is BooleanLiteralSchemaConstraint && !constraint.allowsAllValues) unsatisfied(pointer)
+                val sample = when {
+                    preset?.isObject == true -> jsonNodeFactory.objectNode()
+                    preset?.isArray == true -> jsonNodeFactory.arrayNode()
+                    else -> TextNode(generateRandomFakerString())
+                }
+                // An unconstrained slot may need to avoid another contains match.
+                if (accept(sample)) sample else listOf(NullNode.instance, BooleanNode.FALSE, jsonNodeFactory.numberNode(0))
+                    .firstOrNull(accept) ?: unsatisfied(pointer)
+            }
+            is ObjectSchemaConstraint -> generateObjectValue(constraint, preset)
+            is ArraySchemaConstraint -> generateArrayValue(constraint, preset)
             is StringSchemaConstraint -> generateStringValue(constraint)
             is NumberSchemaConstraint -> generateNumberValue(constraint)
             is IntegerSchemaConstraint -> generateIntegerValue(constraint)
-            is BooleanSchemaConstraint -> BooleanNode.valueOf(faker.bool().bool())
+            is BooleanSchemaConstraint -> {
+                val candidate = BooleanNode.valueOf(faker.bool().bool())
+                if (accept(candidate)) candidate else BooleanNode.valueOf(!candidate.booleanValue())
+            }
             is NullSchemaConstraint -> NullNode.instance
-            is CompositeSchemaConstraint -> generateCompositeValue(constraint, effectiveSchemaPropertyGenerationMode)
-            is AnySchemaConstraint -> TextNode(generateRandomFakerString())
+            is CompositeSchemaConstraint -> return generateCompositeValue(constraint, preset, accept)
         }
+        if (value.isValueNode) consume(pointer, characters = value.asText().length)
+        if (!accept(value)) unsatisfied(pointer)
+        return value
     }
 
-    private fun generateBooleanLiteral(constraint: BooleanLiteralSchemaConstraint): JsonNode {
-        if (!constraint.allowsAllValues) {
-            throw JsonSchemaGenerationException(
-                message = "Boolean schema 'false' cannot generate any value.",
-                jsonPointer = constraint.jsonPointer
-            )
-        }
-        return TextNode(generateRandomFakerString())
-    }
+    private fun Generation.generateObjectValue(constraint: ObjectSchemaConstraint, preset: JsonNode?): JsonNode {
+        var result = jsonNodeFactory.objectNode()
+        val pointer = constraint.jsonPointer
+        val active = mutableListOf(constraint)
+        var minimum = constraint.minimumProperties ?: 0
+        var maximum = constraint.maximumProperties ?: Int.MAX_VALUE
+        checkSize(pointer, nodes = minimum)
 
-    private fun generateObjectValue(
-        constraint: ObjectSchemaConstraint,
-        schemaPropertyGenerationMode: SchemaPropertyGenerationMode
-    ): JsonNode {
-        val generatedObjectNode = jsonNodeFactory.objectNode()
-        val generatedPropertyNames = mutableSetOf<String>()
-
-        constraint.requiredProperties.forEach { requiredPropertyName ->
-            val propertyConstraint = constraint.propertyConstraints[requiredPropertyName]
-            generatedObjectNode.set<JsonNode>(
-                requiredPropertyName,
-                generateValue(
-                    propertyConstraint ?: AnySchemaConstraint(constraint.jsonPointer, jsonNodeFactory.objectNode()),
-                    schemaPropertyGenerationMode
-                )
-            )
-            generatedPropertyNames.add(requiredPropertyName)
-        }
-
-        val optionalPropertyNames = constraint.propertyConstraints.keys
-            .filterNot { propertyName -> generatedPropertyNames.contains(propertyName) }
-        val optionalPropertyNamesToGenerate = when (schemaPropertyGenerationMode) {
-            SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL -> optionalPropertyNames
-            SchemaPropertyGenerationMode.REQUIRED_ONLY -> {
-                val minimumProperties = constraint.minimumProperties ?: generatedPropertyNames.size
-                val minimumOptionalPropertyCount = max(0, minimumProperties - generatedPropertyNames.size)
-                optionalPropertyNames.take(minimumOptionalPropertyCount)
+        // Stage a trigger and its entire dependency closure together. Optional groups can be rejected
+        // without removing a key on which an already accepted property depends.
+        fun include(names: Collection<String>) {
+            val additions = linkedSetOf<String>()
+            val pending = ArrayDeque<String>()
+            val expanded = active.toMutableList()
+            val wholeObjectRules = linkedMapOf<String, JsonSchemaConstraint>()
+            var newMinimum = minimum
+            var newMaximum = maximum
+            fun requireName(name: String) {
+                if (!result.has(name) && additions.add(name)) pending.add(name)
             }
-            SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL_COMMENTED -> optionalPropertyNames
-        }
-
-        optionalPropertyNamesToGenerate.forEach { optionalPropertyName ->
-            val propertyConstraint = constraint.propertyConstraints.getValue(optionalPropertyName)
-            val optionalPropertyValue = try {
-                generateValue(propertyConstraint, schemaPropertyGenerationMode)
-            } catch (cancellationException: CancellationException) {
-                throw cancellationException
-            } catch (cancellationException: ProcessCanceledException) {
-                throw cancellationException
-            } catch (_: Exception) {
-                null
-            } ?: return@forEach
-            generatedObjectNode.set<JsonNode>(optionalPropertyName, optionalPropertyValue)
-            generatedPropertyNames.add(optionalPropertyName)
-        }
-
-        constraint.patternPropertyConstraints.forEach { (patternExpression, patternConstraint) ->
-            val generatedPropertyName = generatePropertyNameFromPattern(patternExpression)
-            if (generatedPropertyName != null && !generatedObjectNode.has(generatedPropertyName)) {
-                val patternPropertyValue = try {
-                    generateValue(patternConstraint, schemaPropertyGenerationMode)
-                } catch (cancellationException: CancellationException) {
-                    throw cancellationException
-                } catch (cancellationException: ProcessCanceledException) {
-                    throw cancellationException
-                } catch (_: Exception) {
-                    null
-                } ?: return@forEach
-                generatedObjectNode.set<JsonNode>(
-                    generatedPropertyName,
-                    patternPropertyValue
-                )
-                generatedPropertyNames.add(generatedPropertyName)
-            }
-        }
-
-        constraint.dependentRequiredProperties.forEach { (triggerPropertyName, dependentPropertyNames) ->
-            if (generatedObjectNode.has(triggerPropertyName)) {
-                dependentPropertyNames.forEach { dependentPropertyName ->
-                    if (!generatedObjectNode.has(dependentPropertyName)) {
-                        val dependentPropertyConstraint = constraint.propertyConstraints[dependentPropertyName]
-                            ?: AnySchemaConstraint(constraint.jsonPointer, jsonNodeFactory.objectNode())
-                        generatedObjectNode.set<JsonNode>(
-                            dependentPropertyName,
-                            generateValue(dependentPropertyConstraint, schemaPropertyGenerationMode)
-                        )
-                        generatedPropertyNames.add(dependentPropertyName)
+            names.forEach(::requireName)
+            while (pending.isNotEmpty()) {
+                checkCancellation()
+                val name = pending.removeFirst()
+                var index = 0
+                while (index < expanded.size) {
+                    checkCancellation()
+                    val schema = expanded[index++]
+                    schema.dependentRequiredProperties[name]?.forEach(::requireName)
+                    val dependency = schema.dependentSchemaConstraints[name] ?: continue
+                    if (dependency is BooleanLiteralSchemaConstraint && !dependency.allowsAllValues) unsatisfied(pointer)
+                    if (dependency is CompositeSchemaConstraint || dependency.schemaNode.has("const") ||
+                        dependency.schemaNode.has("enum")) {
+                        wholeObjectRules[dependency.jsonPointer] = dependency
+                        continue
+                    }
+                    if (dependency !is ObjectSchemaConstraint || expanded.any { it === dependency }) continue
+                    expanded.add(dependency)
+                    newMinimum = maxOf(newMinimum, dependency.minimumProperties ?: 0)
+                    newMaximum = minOf(newMaximum, dependency.maximumProperties ?: Int.MAX_VALUE)
+                    dependency.requiredProperties.forEach(::requireName)
+                    // New rules may also apply to names processed before this trigger.
+                    for (trigger in dependency.dependentRequiredProperties.keys + dependency.dependentSchemaConstraints.keys) {
+                        if (result.has(trigger) || trigger in additions) pending.add(trigger)
                     }
                 }
+                if (result.size() + additions.size > newMaximum || newMinimum > newMaximum) unsatisfied(pointer)
             }
+            checkSize(pointer, nodes = maxOf(newMinimum - result.size(), additions.size))
+            if (wholeObjectRules.isNotEmpty()) {
+                val selected = result.fieldNames().asSequence().toSet() + additions
+                result = generateDependentObject(expanded, wholeObjectRules.values, selected, preset)
+                // This candidate already includes optional fields and passed whole-object validation.
+                maximum = result.size()
+                return
+            }
+            val updates = jsonNodeFactory.objectNode()
+            val affected = if (expanded.size == active.size) additions else result.fieldNames().asSequence().toSet() + additions
+            for (name in affected) {
+                consume(pointer, characters = name.length)
+                val rules = propertyConstraints(expanded, name)
+                val rule = intersect(rules, pointer)
+                val value = generate(rule, result.get(name) ?: preset?.get(name)) { candidate ->
+                    rules.size < 2 || rules.all { matches(it.schemaNode, candidate) }
+                }
+                updates.set<JsonNode>(name, value)
+            }
+            result.setAll<JsonNode>(updates)
+            active.addAll(expanded.drop(active.size))
+            minimum = newMinimum
+            maximum = newMaximum
         }
 
-        constraint.dependentSchemaConstraints.forEach { (triggerPropertyName, dependentConstraint) ->
-            if (generatedObjectNode.has(triggerPropertyName)) {
-                val generatedDependentNode = generateValue(dependentConstraint, schemaPropertyGenerationMode)
-                if (generatedDependentNode.isObject) {
-                    val dependentObjectNode = generatedDependentNode as ObjectNode
-                    dependentObjectNode.properties().forEach { dependentField ->
-                        if (!generatedObjectNode.has(dependentField.key)) {
-                            generatedObjectNode.set<JsonNode>(dependentField.key, dependentField.value)
-                            generatedPropertyNames.add(dependentField.key)
-                        }
+        include(constraint.requiredProperties)
+        fun shouldAdd() = result.size() < maximum && (!requiredOnly || result.size() < minimum)
+        fun tryName(name: String) {
+            if (shouldAdd() && !result.has(name)) attempt { include(listOf(name)) }
+        }
+        var index = 0
+        while (index < active.size && shouldAdd()) {
+            val schema = active[index++]
+            for (name in schema.propertyConstraints.keys) {
+                if (!shouldAdd()) break
+                tryName(name)
+            }
+            for (pattern in schema.patternPropertyConstraints.keys) {
+                if (!shouldAdd()) break
+                generatePropertyName(pattern, result.size(), pointer)?.let(::tryName)
+            }
+        }
+        var suffix = 0
+        var misses = 0
+        while (result.size() < minimum) {
+            checkCancellation()
+            val previousSize = result.size()
+            val name = "property${++suffix}"
+            if (result.has(name)) continue
+            tryName(name)
+            if (result.size() == previousSize) {
+                for (pattern in active.flatMap { it.patternPropertyConstraints.keys }) {
+                    generatePropertyName(pattern, suffix, pointer)?.let(::tryName)
+                    if (result.size() > previousSize) break
+                }
+            }
+            misses = if (result.size() == previousSize) misses + 1 else 0
+            if (misses >= 16) unsatisfied(pointer)
+        }
+        return result
+    }
+
+    private fun Generation.generateDependentObject(
+        active: List<ObjectSchemaConstraint>,
+        wholeObjectRules: Collection<JsonSchemaConstraint>,
+        selected: Set<String>,
+        preset: JsonNode?
+    ): ObjectNode {
+        val root = active.first()
+        val seed = jsonNodeFactory.objectNode()
+        val required = seed.putArray("required")
+        selected.forEach { required.add(it) }
+        var merged: JsonNode = seed
+        for (schema in active) {
+            checkCancellation()
+            // Promote active dependencies once, retaining rules for newly generated keys.
+            val base = removeKeywordsFromSchema(schema.schemaNode, setOf("dependentSchemas")) as ObjectNode
+            val remaining = jsonNodeFactory.objectNode()
+            for ((trigger, rule) in schema.dependentSchemaConstraints) {
+                checkCancellation()
+                if (trigger !in selected) remaining.set<JsonNode>(trigger, rule.schemaNode)
+            }
+            if (!remaining.isEmpty) base.set<JsonNode>("dependentSchemas", remaining)
+            merged = mergeSchemaNodes(merged, base)
+        }
+        for (rule in wholeObjectRules) {
+            checkCancellation()
+            merged = mergeSchemaNodes(merged, rule.schemaNode)
+        }
+        return generate(normalizer.createConstraint(merged, root.jsonPointer), preset) { candidate ->
+            candidate is ObjectNode && matches(root.schemaNode, candidate)
+        } as ObjectNode
+    }
+
+    private fun Generation.propertyConstraints(schemas: List<ObjectSchemaConstraint>, name: String): List<JsonSchemaConstraint> {
+        val constraints = mutableListOf<JsonSchemaConstraint>()
+        for (schema in schemas) {
+            val before = constraints.size
+            schema.propertyConstraints[name]?.let(constraints::add)
+            for ((pattern, rule) in schema.patternPropertyConstraints) {
+                checkCancellation()
+                if (propertyPatterns.getOrPut(pattern) { Regex(pattern) }.containsMatchIn(name)) constraints.add(rule)
+            }
+            if (before == constraints.size) schema.additionalPropertiesConstraint?.let(constraints::add)
+        }
+        if (constraints.isEmpty()) schemas.mapNotNullTo(constraints) { it.unevaluatedPropertiesConstraint }
+        return constraints
+    }
+
+    private fun intersect(rules: List<JsonSchemaConstraint>, pointer: String): JsonSchemaConstraint = when (rules.size) {
+        0 -> AnySchemaConstraint(pointer, jsonNodeFactory.objectNode())
+        1 -> rules.first()
+        else -> normalizer.createConstraint(rules.map { it.schemaNode }.reduce(::mergeSchemaNodes), pointer)
+    }
+
+    private fun Generation.generateArrayValue(constraint: ArraySchemaConstraint, preset: JsonNode?): JsonNode {
+        val pointer = constraint.jsonPointer
+        val result = jsonNodeFactory.arrayNode()
+        val contains = constraint.containsConstraint
+        val minimumContains = if (contains == null) 0 else constraint.minimumContains ?: 1
+        val maximumContains = constraint.maximumContains ?: Int.MAX_VALUE
+        val minimum = maxOf(constraint.minimumItems ?: 0, minimumContains)
+        val maximum = constraint.maximumItems ?: Int.MAX_VALUE
+        val target = maxOf(minimum, constraint.prefixItemConstraints.size, preset?.size() ?: 0).coerceAtMost(maximum)
+        if (minimum > maximum || minimumContains > maximumContains) unsatisfied(pointer)
+        checkSize(pointer, nodes = minimum)
+        val seen = if (constraint.uniqueItems) hashSetOf<JsonNode>() else null
+        val matchingItem by lazy {
+            intersect(listOfNotNull(constraint.itemConstraint, contains), pointer)
+        }
+        var matchesCount = 0
+        while (result.size() < target || matchesCount < minimumContains) {
+            val index = result.size()
+            checkCancellation()
+            if (index >= maximum) unsatisfied(pointer)
+            val position = constraint.prefixItemConstraints.getOrNull(index) ?: constraint.itemConstraint
+            val regular = position ?: constraint.unevaluatedItemsConstraint
+            fun allowed(node: JsonNode): Boolean = (seen == null || uniqueKey(node) !in seen) &&
+                (contains == null || matchesCount < maximumContains || !matches(contains.schemaNode, node))
+
+            // A contains match evaluates this position even if no items schema applies to it.
+            val needsMatch = matchesCount < minimumContains ||
+                (position == null && regular != null && index < minimum && matchesCount < maximumContains)
+            val matching = if (contains != null && needsMatch) {
+                attempt {
+                    val rule = if (position === constraint.itemConstraint) matchingItem
+                        else intersect(listOfNotNull(position, contains), pointer)
+                    generate(rule, preset?.get(index)) { value ->
+                        allowed(value) && matches(contains.schemaNode, value) &&
+                            (position == null || matches(position.schemaNode, value))
                     }
                 }
-            }
-        }
-
-        val maximumProperties = constraint.maximumProperties
-        if (maximumProperties != null && generatedObjectNode.size() > maximumProperties) {
-            val removablePropertyNames = generatedObjectNode.fieldNames().asSequence().toList()
-                .filterNot { propertyName -> constraint.requiredProperties.contains(propertyName) }
-            val removableIterator = removablePropertyNames.iterator()
-            while (generatedObjectNode.size() > maximumProperties && removableIterator.hasNext()) {
-                generatedObjectNode.remove(removableIterator.next())
-            }
-        }
-
-        return generatedObjectNode
-    }
-
-    private fun generateArrayValue(
-        constraint: ArraySchemaConstraint,
-        schemaPropertyGenerationMode: SchemaPropertyGenerationMode
-    ): JsonNode {
-        val generatedArrayNode = jsonNodeFactory.arrayNode()
-        val minimumItems = constraint.minimumItems ?: 0
-        val maximumItems = constraint.maximumItems ?: max(3, minimumItems)
-
-        if (minimumItems > maximumItems) {
-            throw JsonSchemaGenerationException(
-                message = "Array bounds are contradictory (minItems > maxItems).",
-                jsonPointer = constraint.jsonPointer
-            )
-        }
-
-        constraint.prefixItemConstraints.forEach { prefixConstraint ->
-            if (generatedArrayNode.size() < maximumItems) {
-                generatedArrayNode.add(generateValue(prefixConstraint, schemaPropertyGenerationMode))
-            }
-        }
-
-        val targetCount = max(minimumItems, generatedArrayNode.size())
-        while (generatedArrayNode.size() < targetCount && generatedArrayNode.size() < maximumItems) {
-            val itemConstraint = constraint.itemConstraint ?: AnySchemaConstraint(constraint.jsonPointer, jsonNodeFactory.objectNode())
-            generatedArrayNode.add(generateValue(itemConstraint, schemaPropertyGenerationMode))
-        }
-
-        val containsConstraint = constraint.containsConstraint
-        if (containsConstraint != null) {
-            val minimumContains = constraint.minimumContains ?: 1
-            var matchedContainsCount = countContainsMatches(generatedArrayNode, containsConstraint)
-            while (matchedContainsCount < minimumContains) {
-                if (generatedArrayNode.size() >= maximumItems) {
-                    throw JsonSchemaGenerationException(
-                        message = "Unable to satisfy contains/minContains without exceeding maxItems.",
-                        jsonPointer = constraint.jsonPointer
-                    )
+            } else null
+            val value = matching ?: run {
+                if (index >= target) unsatisfied(pointer)
+                val rule = regular ?: AnySchemaConstraint(pointer, jsonNodeFactory.objectNode())
+                val attempts = if (seen != null && !rule.schemaNode.has("enum") && !rule.schemaNode.has("const")) 16 else 1
+                var candidate: JsonNode? = null
+                for (retry in 0 until attempts) {
+                    candidate = attempt { generate(rule, preset?.get(index), ::allowed) }
+                    if (candidate != null) break
                 }
-                generatedArrayNode.add(generateValue(containsConstraint, schemaPropertyGenerationMode))
-                matchedContainsCount = countContainsMatches(generatedArrayNode, containsConstraint)
+                candidate
             }
-
-            val maximumContains = constraint.maximumContains
-            if (maximumContains != null && matchedContainsCount > maximumContains) {
-                throw JsonSchemaGenerationException(
-                    message = "Generated array violates maxContains constraint.",
-                    jsonPointer = constraint.jsonPointer
-                )
+            if (value == null) {
+                if (index >= minimum && matchesCount >= minimumContains) break
+                unsatisfied(pointer)
             }
+            result.add(value)
+            seen?.add(uniqueKey(value))
+            if (contains != null && matches(contains.schemaNode, value)) matchesCount++
         }
-
-        if (constraint.uniqueItems) {
-            enforceUniqueArrayItems(
-                generatedArrayNode,
-                constraint.itemConstraint,
-                constraint.jsonPointer,
-                schemaPropertyGenerationMode
-            )
-        }
-
-        return generatedArrayNode
+        return result
     }
 
-    private fun countContainsMatches(generatedArrayNode: ArrayNode, containsConstraint: JsonSchemaConstraint): Int {
-        return generatedArrayNode.count { arrayElement ->
-            validationService.validateAgainstSchemaNode(containsConstraint.schemaNode, arrayElement)
+    private fun uniqueKey(value: JsonNode): JsonNode = when {
+        value.isNumber -> DecimalNode(value.decimalValue().stripTrailingZeros())
+        value.isArray -> jsonNodeFactory.arrayNode().also { array -> value.forEach { array.add(uniqueKey(it)) } }
+        value.isObject -> jsonNodeFactory.objectNode().also { obj ->
+            for ((name, child) in value.properties()) obj.set<JsonNode>(name, uniqueKey(child))
         }
+        else -> value
     }
 
-    private fun enforceUniqueArrayItems(
-        generatedArrayNode: ArrayNode,
-        itemConstraint: JsonSchemaConstraint?,
-        jsonPointer: String,
-        schemaPropertyGenerationMode: SchemaPropertyGenerationMode
-    ) {
-        val elementTextValues = mutableSetOf<String>()
-        for (index in 0 until generatedArrayNode.size()) {
-            val existingElement = generatedArrayNode[index]
-            val elementText = existingElement.toString()
-            if (!elementTextValues.add(elementText)) {
-                val replacementConstraint = itemConstraint ?: AnySchemaConstraint(jsonPointer, jsonNodeFactory.objectNode())
-                val replacementElement = generateValue(replacementConstraint, schemaPropertyGenerationMode)
-                if (!elementTextValues.add(replacementElement.toString())) {
-                    throw JsonSchemaGenerationException(
-                        message = "Unable to satisfy uniqueItems constraint.",
-                        jsonPointer = jsonPointer
-                    )
+    private fun Generation.generateStringValue(constraint: StringSchemaConstraint): JsonNode {
+        val pointer = constraint.jsonPointer
+        val minimum = constraint.minimumLength ?: 0
+        val maximum = constraint.maximumLength ?: Int.MAX_VALUE
+        if (minimum > maximum) unsatisfied(pointer)
+        checkSize(pointer, characters = minimum)
+        val pattern = constraint.patternExpression
+        val sample = pattern?.let {
+            JsonSchemaPatternGenerator.generate(it, minimum, maximum, { size -> checkSize(pointer, characters = size) }, checkCancellation)
+        } ?: generateStringByFormat(constraint.formatName)
+        val length = sample.codePointCount(0, sample.length)
+        val value = when {
+            length > maximum -> sample.take(sample.offsetByCodePoints(0, maximum))
+            length < minimum -> buildString(minimum) {
+                append(sample)
+                repeat(minimum - length) {
+                    if (it % 4096 == 0) checkCancellation()
+                    append('x')
                 }
-                generatedArrayNode.set(index, replacementElement)
             }
+            else -> sample
         }
-    }
-
-    private fun generateStringValue(constraint: StringSchemaConstraint): JsonNode {
-        var generatedValue = generateStringByFormatOrPattern(
-            formatName = constraint.formatName,
-            patternExpression = constraint.patternExpression
-        )
-
-        val minimumLength = constraint.minimumLength ?: 0
-        val maximumLength = constraint.maximumLength ?: max(minimumLength, generatedValue.length + 4)
-
-        if (minimumLength > maximumLength) {
-            throw JsonSchemaGenerationException(
-                message = "String bounds are contradictory (minLength > maxLength).",
-                jsonPointer = constraint.jsonPointer
-            )
-        }
-
-        if (generatedValue.length < minimumLength) {
-            val missingLength = minimumLength - generatedValue.length
-            generatedValue += "x".repeat(missingLength)
-        }
-        if (generatedValue.length > maximumLength) {
-            generatedValue = generatedValue.take(maximumLength)
-        }
-
-        val patternExpression = constraint.patternExpression
-        if (!patternExpression.isNullOrBlank()) {
-            val generatedMatchesPattern = runCatching {
-                Regex(patternExpression).matches(generatedValue)
-            }.getOrDefault(false)
-            if (!generatedMatchesPattern) {
-                throw JsonSchemaGenerationException(
-                    message = "Unable to generate value for pattern: $patternExpression",
-                    jsonPointer = constraint.jsonPointer
-                )
-            }
-        }
-
-        return TextNode(generatedValue)
+        if (pattern != null && !Regex(pattern).containsMatchIn(value)) unsatisfied(pointer)
+        return TextNode(value)
     }
 
     private fun generateNumberValue(constraint: NumberSchemaConstraint): JsonNode {
@@ -333,229 +438,74 @@ class JsonSchemaValueGenerator(private val project: Project) {
         return BigIntegerNode(generatedValue.toBigIntegerExact())
     }
 
-    private fun generateCompositeValue(
+    private fun Generation.generateCompositeValue(
         constraint: CompositeSchemaConstraint,
-        schemaPropertyGenerationMode: SchemaPropertyGenerationMode
+        preferred: JsonNode?,
+        accept: (JsonNode) -> Boolean
     ): JsonNode {
-        if (constraint.oneOfConstraints.isNotEmpty()) {
-            return generateOneOfValue(constraint, schemaPropertyGenerationMode)
-        }
-
-        if (constraint.anyOfConstraints.isNotEmpty()) {
-            return generateAnyOfValue(constraint, schemaPropertyGenerationMode)
-        }
-
-        if (constraint.ifConstraint != null || constraint.thenConstraint != null || constraint.elseConstraint != null) {
-            return generateConditionalValue(constraint, schemaPropertyGenerationMode)
-        }
-
-        if (constraint.allOfConstraints.isNotEmpty()) {
-            val mergedSchemaNode = constraint.allOfConstraints.fold(
-                removeKeywordFromSchema(constraint.schemaNode, "allOf")
-            ) { accumulatedSchemaNode, allOfConstraint ->
-                mergeSchemaNodes(accumulatedSchemaNode, allOfConstraint.schemaNode)
-            }
-            val mergedConstraint = normalizer.createConstraint(mergedSchemaNode, constraint.jsonPointer)
-            val generatedNode = generateValue(mergedConstraint, schemaPropertyGenerationMode)
-            if (!validationService.validateAgainstSchemaNode(constraint.schemaNode, generatedNode)) {
-                throw JsonSchemaGenerationException(
-                    message = "Unable to satisfy allOf constraints.",
-                    jsonPointer = constraint.jsonPointer
-                )
-            }
-            return generatedNode
-        }
-
-        val generatedBaseNode = constraint.baseConstraint?.let {
-            generateValue(it, schemaPropertyGenerationMode)
-        } ?: TextNode(generateRandomFakerString())
-        constraint.notConstraint?.let { notConstraint ->
-            if (validationService.validateAgainstSchemaNode(notConstraint.schemaNode, generatedBaseNode)) {
-                throw JsonSchemaGenerationException(
-                    message = "Generated value violates not constraint.",
-                    jsonPointer = constraint.jsonPointer
-                )
+        val schema = constraint.schemaNode
+        val pointer = constraint.jsonPointer
+        fun candidate(node: JsonNode): JsonNode? = attempt {
+            checkCancellation()
+            generate(normalizer.createConstraint(node, pointer), preferred) { value ->
+                accept(value) && matches(schema, value)
             }
         }
-
-        if (!validationService.validateAgainstSchemaNode(constraint.schemaNode, generatedBaseNode)) {
-            throw JsonSchemaGenerationException(
-                message = "Unable to satisfy composite constraints.",
-                jsonPointer = constraint.jsonPointer
-            )
+        // The full schema validator enforces oneOf exclusivity, not, and the selected conditional branch.
+        when {
+            constraint.oneOfConstraints.isNotEmpty() || constraint.anyOfConstraints.isNotEmpty() -> {
+                val oneOf = constraint.oneOfConstraints.isNotEmpty()
+                val branches = if (oneOf) constraint.oneOfConstraints else constraint.anyOfConstraints
+                val base = removeKeywordsFromSchema(schema, setOf(if (oneOf) "oneOf" else "anyOf"))
+                for (branch in branches) {
+                    checkCancellation()
+                    candidate(mergeSchemaNodes(base, branch.schemaNode))?.let { return it }
+                }
+            }
+            constraint.ifConstraint != null -> {
+                val base = removeKeywordsFromSchema(schema, setOf("if", "then", "else"))
+                val condition = constraint.ifConstraint.schemaNode
+                if (!condition.isBoolean || condition.booleanValue()) {
+                    val positive = mergeSchemaNodes(base, condition)
+                    candidate(constraint.thenConstraint?.let { mergeSchemaNodes(positive, it.schemaNode) } ?: positive)
+                        ?.let { return it }
+                }
+                constraint.elseConstraint?.let { branch ->
+                    candidate(mergeSchemaNodes(base, branch.schemaNode))?.let { return it }
+                }
+                candidate(base)?.let { return it }
+            }
+            constraint.allOfConstraints.isNotEmpty() -> {
+                val base = removeKeywordsFromSchema(schema, setOf("allOf"))
+                val merged = constraint.allOfConstraints.fold(base) { current, branch ->
+                    checkCancellation()
+                    mergeSchemaNodes(current, branch.schemaNode)
+                }
+                candidate(merged)?.let { return it }
+            }
+            constraint.possibleTypeNames.size > 1 -> {
+                for (type in constraint.possibleTypeNames) {
+                    checkCancellation()
+                    candidate(jsonNodeFactory.objectNode().setAll<ObjectNode>(schema as ObjectNode).put("type", type))
+                        ?.let { return it }
+                }
+            }
+            constraint.notConstraint != null -> {
+                candidate(removeKeywordsFromSchema(schema, setOf("not")))?.let { return it }
+            }
         }
-        return generatedBaseNode
+        unsatisfied(pointer)
     }
 
-    private fun generateOneOfValue(
-        constraint: CompositeSchemaConstraint,
-        schemaPropertyGenerationMode: SchemaPropertyGenerationMode
-    ): JsonNode {
-        val baseSchemaWithoutOneOf = removeKeywordFromSchema(constraint.schemaNode, "oneOf")
-        constraint.oneOfConstraints.forEachIndexed { index, oneOfConstraint ->
-            val candidateSchemaNode = mergeSchemaNodes(baseSchemaWithoutOneOf, oneOfConstraint.schemaNode)
-            val generatedCandidate = generateValue(
-                normalizer.createConstraint(
-                    candidateSchemaNode,
-                    "${constraint.jsonPointer}/oneOf/$index"
-                ),
-                schemaPropertyGenerationMode
-            )
-
-            val validBranchCount = constraint.oneOfConstraints.count { branchConstraint ->
-                validationService.validateAgainstSchemaNode(branchConstraint.schemaNode, generatedCandidate)
-            }
-            val validatesComposite = validationService.validateAgainstSchemaNode(constraint.schemaNode, generatedCandidate)
-            if (validBranchCount == 1 && validatesComposite) {
-                return generatedCandidate
-            }
-        }
-
-        throw JsonSchemaGenerationException(
-            message = "Unable to satisfy oneOf constraints.",
-            jsonPointer = constraint.jsonPointer
-        )
-    }
-
-    private fun generateAnyOfValue(
-        constraint: CompositeSchemaConstraint,
-        schemaPropertyGenerationMode: SchemaPropertyGenerationMode
-    ): JsonNode {
-        val baseSchemaWithoutAnyOf = removeKeywordFromSchema(constraint.schemaNode, "anyOf")
-        constraint.anyOfConstraints.forEachIndexed { index, anyOfConstraint ->
-            val candidateSchemaNode = mergeSchemaNodes(baseSchemaWithoutAnyOf, anyOfConstraint.schemaNode)
-            val generatedCandidate = generateValue(
-                normalizer.createConstraint(
-                    candidateSchemaNode,
-                    "${constraint.jsonPointer}/anyOf/$index"
-                ),
-                schemaPropertyGenerationMode
-            )
-            if (validationService.validateAgainstSchemaNode(constraint.schemaNode, generatedCandidate)) {
-                return generatedCandidate
-            }
-        }
-
-        throw JsonSchemaGenerationException(
-            message = "Unable to satisfy anyOf constraints.",
-            jsonPointer = constraint.jsonPointer
-        )
-    }
-
-    private fun generateConditionalValue(
-        constraint: CompositeSchemaConstraint,
-        schemaPropertyGenerationMode: SchemaPropertyGenerationMode
-    ): JsonNode {
-        val baseSchemaWithoutConditional = removeKeywordsFromSchema(
-            schemaNode = constraint.schemaNode,
-            keywordNames = setOf("if", "then", "else")
-        )
-
-        val ifConstraint = constraint.ifConstraint
-        val thenConstraint = constraint.thenConstraint
-        val elseConstraint = constraint.elseConstraint
-
-        if (ifConstraint != null && thenConstraint != null) {
-            val thenSchemaNode = mergeSchemaNodes(baseSchemaWithoutConditional, thenConstraint.schemaNode)
-            val generatedThenNode = generateValue(
-                normalizer.createConstraint(thenSchemaNode, constraint.jsonPointer),
-                schemaPropertyGenerationMode
-            )
-            val validatesIf = validationService.validateAgainstSchemaNode(ifConstraint.schemaNode, generatedThenNode)
-            val validatesFull = validationService.validateAgainstSchemaNode(constraint.schemaNode, generatedThenNode)
-            if (validatesIf && validatesFull) {
-                return generatedThenNode
-            }
-        }
-
-        if (ifConstraint != null && elseConstraint != null) {
-            val elseSchemaNode = mergeSchemaNodes(baseSchemaWithoutConditional, elseConstraint.schemaNode)
-            val generatedElseNode = generateValue(
-                normalizer.createConstraint(elseSchemaNode, constraint.jsonPointer),
-                schemaPropertyGenerationMode
-            )
-            val validatesIf = validationService.validateAgainstSchemaNode(ifConstraint.schemaNode, generatedElseNode)
-            val validatesFull = validationService.validateAgainstSchemaNode(constraint.schemaNode, generatedElseNode)
-            if (!validatesIf && validatesFull) {
-                return generatedElseNode
-            }
-        }
-
-        val generatedFallbackNode = constraint.baseConstraint?.let {
-            generateValue(it, schemaPropertyGenerationMode)
-        } ?: generateValue(
-            normalizer.createConstraint(baseSchemaWithoutConditional, constraint.jsonPointer),
-            schemaPropertyGenerationMode
-        )
-
-        if (!validationService.validateAgainstSchemaNode(constraint.schemaNode, generatedFallbackNode)) {
-            throw JsonSchemaGenerationException(
-                message = "Unable to satisfy if/then/else constraints.",
-                jsonPointer = constraint.jsonPointer
-            )
-        }
-
-        return generatedFallbackNode
-    }
-
-    private fun resolvePresetValue(schemaNode: JsonNode): JsonNode? {
-        val constNode = schemaNode.path("const")
-        if (!constNode.isMissingNode) {
-            return constNode
-        }
-
-        val enumNode = schemaNode.path("enum")
-        if (enumNode.isArray && enumNode.size() > 0) {
-            return enumNode.first()
-        }
-
-        val defaultNode = schemaNode.path("default")
-        if (!defaultNode.isMissingNode && !defaultNode.isNull) {
-            return defaultNode
-        }
-
-        val examplesNode = schemaNode.path("examples")
-        if (examplesNode.isArray && examplesNode.size() > 0) {
-            return examplesNode.first()
-        }
-
-        return null
-    }
-
-    private fun generateStringByFormatOrPattern(formatName: String?, patternExpression: String?): String {
-        formatName?.let { format ->
-            return when (format) {
-                "email" -> faker.internet().emailAddress()
-                "uuid" -> faker.internet().uuid()
-                "uri", "url" -> faker.internet().url()
-                "hostname" -> faker.internet().domainName()
-                "date-time" -> Instant.now().atOffset(ZoneOffset.UTC).toString()
-                "date" -> LocalDate.now(ZoneOffset.UTC).toString()
-                "ipv4" -> faker.internet().ipV4Address()
-                else -> generateRandomFakerString()
-            }
-        }
-
-        patternExpression?.let { pattern ->
-            if (pattern == "^[0-9]+$" || pattern == "^[\\\\d]+$") {
-                return faker.number().digits(Random.nextInt(4, 12))
-            }
-            if (pattern == "^[A-Za-z]+$" || pattern == "^[a-zA-Z]+$") {
-                return faker.regexify("[A-Za-z]{${Random.nextInt(4, 12)}}")
-            }
-            if (pattern == "^[a-zA-Z0-9_-]+$") {
-                return faker.regexify("[A-Za-z0-9_-]{${Random.nextInt(6, 14)}}")
-            }
-
-            val fixedDigitPattern = Regex("""^\^\\d\{(\d+)}\$$""")
-            val fixedDigitMatch = fixedDigitPattern.matchEntire(pattern)
-            if (fixedDigitMatch != null) {
-                val digitCount = fixedDigitMatch.groupValues[1].toInt()
-                return faker.regexify("\\\\d{$digitCount}")
-            }
-        }
-
-        return generateRandomFakerString()
+    private fun generateStringByFormat(formatName: String?): String = when (formatName) {
+        "email" -> faker.internet().emailAddress()
+        "uuid" -> faker.internet().uuid()
+        "uri", "url" -> faker.internet().url()
+        "hostname" -> faker.internet().domainName()
+        "date-time" -> Instant.now().atOffset(ZoneOffset.UTC).toString()
+        "date" -> LocalDate.now(ZoneOffset.UTC).toString()
+        "ipv4" -> faker.internet().ipV4Address()
+        else -> generateRandomFakerString()
     }
 
     private fun generateRandomFakerString(): String {
@@ -571,47 +521,28 @@ class JsonSchemaValueGenerator(private val project: Project) {
         }
     }
 
-    private fun generatePropertyNameFromPattern(patternExpression: String): String? {
-        val candidateNames = buildList {
-            if (patternExpression.contains("^_")) add("_extension")
-            if (patternExpression.contains("[0-9]")) add("123")
-            if (patternExpression.contains("[A-Za-z]") || patternExpression.contains("[a-zA-Z]")) add("propertyName")
-            if (patternExpression.contains("[a-zA-Z0-9_-]")) add("property_name_1")
-            add("_property")
-            add("property")
-            add(faker.regexify("[A-Za-z0-9_]{8}"))
-        }.distinct()
-
-        val patternRegex = runCatching { Regex(patternExpression) }.getOrNull()
-        if (patternRegex == null) {
-            return candidateNames.firstOrNull()
-        }
-
-        return candidateNames.firstOrNull { candidateName ->
-            patternRegex.matches(candidateName)
-        }
-    }
-
-    private fun removeKeywordFromSchema(schemaNode: JsonNode, keyword: String): JsonNode {
-        if (!schemaNode.isObject) return schemaNode
-        val objectNode = schemaNode.deepCopy() as ObjectNode
-        objectNode.remove(keyword)
-        return objectNode
+    private fun Generation.generatePropertyName(pattern: String, suffix: Int, pointer: String): String? {
+        val regex = propertyPatterns.getOrPut(pattern) { Regex(pattern) }
+        val literalPrefix = pattern.removePrefix("^").takeWhile { it.isLetterOrDigit() || it == '_' || it == '-' }
+        val candidates = listOf("${literalPrefix}property$suffix", "${literalPrefix}$suffix", literalPrefix)
+        return candidates.firstOrNull { it.isNotEmpty() && regex.containsMatchIn(it) }
+            ?: JsonSchemaPatternGenerator.generate(pattern, 1, 256, { checkSize(pointer, characters = it) }, checkCancellation)
+                ?.takeIf { regex.containsMatchIn(it) }
     }
 
     private fun removeKeywordsFromSchema(schemaNode: JsonNode, keywordNames: Set<String>): JsonNode {
-        if (!schemaNode.isObject) return schemaNode
-        val objectNode = schemaNode.deepCopy() as ObjectNode
+        if (schemaNode !is ObjectNode) return schemaNode
+        val objectNode = jsonNodeFactory.objectNode().setAll<ObjectNode>(schemaNode)
         keywordNames.forEach { keywordName -> objectNode.remove(keywordName) }
         return objectNode
     }
 
     private fun mergeSchemaNodes(baseSchemaNode: JsonNode, overridingSchemaNode: JsonNode): JsonNode {
-        if (!baseSchemaNode.isObject || !overridingSchemaNode.isObject) {
-            return overridingSchemaNode.deepCopy()
-        }
+        if (baseSchemaNode.isBoolean) return if (baseSchemaNode.booleanValue()) overridingSchemaNode else baseSchemaNode
+        if (overridingSchemaNode.isBoolean) return if (overridingSchemaNode.booleanValue()) baseSchemaNode else overridingSchemaNode
+        if (baseSchemaNode !is ObjectNode || overridingSchemaNode !is ObjectNode) return overridingSchemaNode
 
-        val mergedSchemaNode = baseSchemaNode.deepCopy() as ObjectNode
+        val mergedSchemaNode = jsonNodeFactory.objectNode().setAll<ObjectNode>(baseSchemaNode)
         for (overridingField in overridingSchemaNode.properties()) {
             val existingFieldNode = mergedSchemaNode.path(overridingField.key)
             val mergedFieldNode = mergeSchemaField(
@@ -631,7 +562,7 @@ class JsonSchemaValueGenerator(private val project: Project) {
         overridingFieldNode: JsonNode
     ): JsonNode {
         if (currentFieldNode == null || currentFieldNode.isMissingNode) {
-            return overridingFieldNode.deepCopy()
+            return overridingFieldNode
         }
 
         return when (fieldName) {
@@ -641,40 +572,42 @@ class JsonSchemaValueGenerator(private val project: Project) {
             "minLength", "minItems", "minProperties", "minimum", "exclusiveMinimum" -> {
                 if (currentFieldNode.isNumber && overridingFieldNode.isNumber) {
                     if (currentFieldNode.decimalValue() >= overridingFieldNode.decimalValue()) {
-                        currentFieldNode.deepCopy()
+                        currentFieldNode
                     } else {
-                        overridingFieldNode.deepCopy()
+                        overridingFieldNode
                     }
                 } else {
-                    overridingFieldNode.deepCopy()
+                    overridingFieldNode
                 }
             }
 
             "maxLength", "maxItems", "maxProperties", "maximum", "exclusiveMaximum" -> {
                 if (currentFieldNode.isNumber && overridingFieldNode.isNumber) {
                     if (currentFieldNode.decimalValue() <= overridingFieldNode.decimalValue()) {
-                        currentFieldNode.deepCopy()
+                        currentFieldNode
                     } else {
-                        overridingFieldNode.deepCopy()
+                        overridingFieldNode
                     }
                 } else {
-                    overridingFieldNode.deepCopy()
+                    overridingFieldNode
                 }
             }
 
             "properties", "patternProperties", "dependentSchemas" -> {
-                if (currentFieldNode.isObject && overridingFieldNode.isObject) {
-                    mergeSchemaNodes(currentFieldNode, overridingFieldNode)
-                } else {
-                    overridingFieldNode.deepCopy()
+                if (currentFieldNode !is ObjectNode) return overridingFieldNode
+                val fields = jsonNodeFactory.objectNode().setAll<ObjectNode>(currentFieldNode)
+                for ((key, rule) in overridingFieldNode.properties()) {
+                    val existing = fields.get(key)
+                    fields.set<JsonNode>(key, if (existing == null) rule else mergeSchemaNodes(existing, rule))
                 }
+                fields
             }
 
             else -> {
                 if (currentFieldNode.isObject && overridingFieldNode.isObject) {
                     mergeSchemaNodes(currentFieldNode, overridingFieldNode)
                 } else {
-                    overridingFieldNode.deepCopy()
+                    overridingFieldNode
                 }
             }
         }
@@ -682,7 +615,7 @@ class JsonSchemaValueGenerator(private val project: Project) {
 
     private fun mergeRequiredArrays(currentFieldNode: JsonNode, overridingFieldNode: JsonNode): JsonNode {
         if (!currentFieldNode.isArray || !overridingFieldNode.isArray) {
-            return overridingFieldNode.deepCopy()
+            return overridingFieldNode
         }
 
         val mergedArrayNode = jsonNodeFactory.arrayNode()
@@ -705,33 +638,33 @@ class JsonSchemaValueGenerator(private val project: Project) {
 
     private fun mergeEnumArrays(currentFieldNode: JsonNode, overridingFieldNode: JsonNode): JsonNode {
         if (!currentFieldNode.isArray || !overridingFieldNode.isArray) {
-            return overridingFieldNode.deepCopy()
+            return overridingFieldNode
         }
 
-        val currentValueSet = currentFieldNode.map { it.toString() }.toSet()
+        val currentValueSet = currentFieldNode.map(::uniqueKey).toSet()
         val mergedArrayNode = jsonNodeFactory.arrayNode()
         overridingFieldNode.forEach { candidateNode ->
-            if (currentValueSet.contains(candidateNode.toString())) {
+            if (currentValueSet.contains(uniqueKey(candidateNode))) {
                 mergedArrayNode.add(candidateNode)
             }
         }
 
-        return if (mergedArrayNode.isEmpty) overridingFieldNode.deepCopy() else mergedArrayNode
+        return if (mergedArrayNode.isEmpty) overridingFieldNode else mergedArrayNode
     }
 
     private fun mergeTypeField(currentFieldNode: JsonNode, overridingFieldNode: JsonNode): JsonNode {
         val currentTypeValues = extractTypeValues(currentFieldNode)
         val overridingTypeValues = extractTypeValues(overridingFieldNode)
         if (currentTypeValues.isEmpty()) {
-            return overridingFieldNode.deepCopy()
+            return overridingFieldNode
         }
         if (overridingTypeValues.isEmpty()) {
-            return currentFieldNode.deepCopy()
+            return currentFieldNode
         }
 
         val intersectionTypeValues = currentTypeValues.intersect(overridingTypeValues.toSet())
         if (intersectionTypeValues.isEmpty()) {
-            return overridingFieldNode.deepCopy()
+            return overridingFieldNode
         }
 
         return if (intersectionTypeValues.size == 1) {

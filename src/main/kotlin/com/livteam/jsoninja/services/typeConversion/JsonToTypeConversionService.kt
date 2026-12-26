@@ -3,6 +3,7 @@ package com.livteam.jsoninja.services.typeConversion
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
+import com.livteam.jsoninja.LocalizationBundle
 import com.livteam.jsoninja.model.SupportedLanguage
 import com.livteam.jsoninja.model.typeConversion.JsonToTypeConversionResult
 import com.livteam.jsoninja.services.JsonObjectMapperService
@@ -34,6 +35,7 @@ class JsonToTypeConversionService(
         }
 
         val jsonNode = objectMapperService.readTreeFast(jsonText)
+        require(!jsonNode.isMissingNode) { LocalizationBundle.message("validation.json.to.type.empty.input") }
         val inferenceContext = JsonToTypeInferenceContext(language, options)
         val inferenceResult = inferenceContext.infer(jsonNode)
         val warnings = inferenceResult.warnings +

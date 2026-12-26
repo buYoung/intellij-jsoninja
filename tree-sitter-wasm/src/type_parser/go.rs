@@ -4,7 +4,7 @@ use tree_sitter::Node;
 
 use crate::diagnostics::Diagnostic;
 use crate::ir::{Annotation, Field, PrimitiveKind, TypeReference};
-use crate::source::{clean_member_name, last_path_segment, named_children, named_children_of_kind, span, text, text_owned};
+use crate::source::{has_token, last_path_segment, named_children, named_children_of_kind, span, text, text_owned};
 
 use super::{
     inline_object_type, list_type, map_type, named_type, nullable_type, primitive_type, union_type,
@@ -75,6 +75,22 @@ pub(crate) fn parse(
             let element_type_node = node.child_by_field_name("element")
                 .or_else(|| named_children(node).into_iter().last());
             element_type_node.map(|child_node| {
+                if node.kind() == "slice_type" && matches!(text(child_node, source_bytes), "byte" | "uint8") {
+                    // encoding/json writes byte slices as Base64, regardless of the field name.
+                    return TypeReference::Literal {
+                        primitive: PrimitiveKind::String,
+                        literal_value: "AQ==".into(),
+                        span: span(node),
+                    };
+                }
+                if node.kind() == "array_type" {
+                    diagnostics.push(Diagnostic::warning(
+                        "go.array.length_ignored",
+                        "Fixed-length Go arrays are sampled as lists without a length constraint.",
+                        Some(span(node)),
+                        declaration_name,
+                    ));
+                }
                 list_type(
                     parse(
                         child_node,
@@ -123,9 +139,9 @@ fn parse_named_or_primitive(
 ) -> TypeReference {
     let simple_name = last_path_segment(raw_name);
     let primitive_kind = match simple_name.as_str() {
-        "string" | "rune" => Some(PrimitiveKind::String),
+        "string" => Some(PrimitiveKind::String),
         "bool" => Some(PrimitiveKind::Boolean),
-        "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "uintptr" | "byte" => {
+        "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "uintptr" | "byte" | "rune" => {
             Some(PrimitiveKind::Integer)
         }
         "float32" | "float64" => Some(PrimitiveKind::Decimal),
@@ -163,14 +179,11 @@ fn parse_inline_struct(
         if field_declaration_node.kind() != "field_declaration" {
             continue;
         }
-        let tag_annotations = extract_go_tag_annotations(field_declaration_node, source_bytes);
-        let type_node = field_declaration_node.child_by_field_name("type");
-        let resolved_type_reference = type_node
-            .map(|child_node| parse(child_node, source_bytes, type_parameter_names, diagnostics, declaration_name))
-            .unwrap_or_else(|| unknown_type(field_declaration_node, source_bytes));
-        let field_name_nodes = named_children_of_kind(field_declaration_node, "field_identifier");
-
-        if field_name_nodes.is_empty() {
+        let annotations = extract_go_tag_annotations(field_declaration_node, source_bytes);
+        let Some(names) = go_json_field_source_name(field_declaration_node, source_bytes, annotations) else {
+            continue;
+        };
+        if names.is_promoted() {
             diagnostics.push(Diagnostic::warning(
                 "go.inline_struct.embedded_field_ignored",
                 "Embedded struct fields are ignored in inline object normalization.",
@@ -179,21 +192,10 @@ fn parse_inline_struct(
             ));
             continue;
         }
-
-        for field_name_node in field_name_nodes {
-            let field_source_name = text(field_name_node, source_bytes);
-            let Some(json_source_name) = go_json_field_source_name(field_source_name, &tag_annotations) else {
-                continue;
-            };
-            fields.push(Field {
-                name: clean_member_name(field_source_name),
-                source_name: json_source_name,
-                optional: false,
-                span: span(field_declaration_node),
-                annotations: tag_annotations.clone(),
-                type_reference: resolved_type_reference.clone(),
-            });
-        }
+        let type_reference = field_declaration_node.child_by_field_name("type")
+            .map(|child_node| parse(child_node, source_bytes, type_parameter_names, diagnostics, declaration_name))
+            .unwrap_or_else(|| unknown_type(field_declaration_node, source_bytes));
+        fields.extend(names.into_fields(field_declaration_node, type_reference));
     }
 
     inline_object_type(fields, span(node))
@@ -276,48 +278,139 @@ fn parse_binary_expression(
 pub(crate) fn extract_go_tag_annotations(
     node: Node<'_>,
     source_bytes: &[u8],
-) -> Vec<crate::ir::Annotation> {
+) -> Vec<Annotation> {
     let Some(tag_node) = node.child_by_field_name("tag") else {
         return Vec::new();
     };
-    let tag_text = normalize_go_tag_text(text(tag_node, source_bytes));
-    let tag_span = span(tag_node);
+    let raw = text(tag_node, source_bytes);
+    let tag = if let Some(inner) = raw.strip_prefix('`').and_then(|value| value.strip_suffix('`')) {
+        inner.replace('\r', "")
+    } else {
+        decode_go_string(raw).unwrap_or_default()
+    };
+    let mut remaining = tag.trim_start_matches(' ');
     let mut annotations = Vec::new();
-
-    for tag_part in tag_text.split_whitespace() {
-        let annotation_name = tag_part.split(':').next().unwrap_or("tag").trim();
-        annotations.push(crate::ir::Annotation {
-            name: annotation_name.to_string(),
-            text: tag_part.to_string(),
-            span: tag_span.clone(),
+    while let Some((key, value)) = remaining.split_once(':') {
+        if key.is_empty() || key.contains(|c: char| c <= ' ' || c == '"' || c == '\x7f') {
+            break;
+        }
+        let Some(content) = value.strip_prefix('"') else { break };
+        let mut chars = content.char_indices();
+        let mut end = None;
+        while let Some((index, ch)) = chars.next() {
+            match ch {
+                '\\' => { chars.next(); }
+                '"' => { end = Some(index + 1); break; }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { break };
+        annotations.push(Annotation {
+            name: key.to_string(),
+            text: remaining[..remaining.len() - content.len() + end].to_string(),
+            span: span(tag_node),
         });
+        remaining = content[end..].trim_start_matches(' ');
     }
-
     annotations
 }
 
-pub(crate) fn go_json_field_source_name(
-    default_source_name: &str,
-    annotations: &[Annotation],
-) -> Option<String> {
-    let Some(json_annotation) = annotations.iter().find(|annotation| annotation.name == "json") else {
-        return Some(default_go_json_field_name(default_source_name));
-    };
-    let tag_value = json_annotation
-        .text
-        .strip_prefix("json:")
-        .unwrap_or("")
-        .trim()
-        .trim_matches('"');
-    let json_name = tag_value.split(',').next().unwrap_or("").trim();
+pub(crate) struct GoJsonFieldNames {
+    names: Vec<(String, String)>,
+    annotations: Vec<Annotation>,
+    optional: bool,
+    quoted: bool,
+}
 
-    if json_name == "-" {
+impl GoJsonFieldNames {
+    pub(crate) fn is_promoted(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    pub(crate) fn into_fields(self, node: Node<'_>, mut field_type: TypeReference) -> Vec<Field> {
+        // The grammar puts an embedded pointer's '*' on the declaration, not the type.
+        if has_token(node, "*") {
+            field_type = nullable_type(field_type, span(node));
+        }
+        if self.quoted {
+            let scalar = match &mut field_type {
+                TypeReference::Nullable { wrapped_type, .. } => wrapped_type.as_mut(),
+                other => other,
+            };
+            if let TypeReference::Primitive { primitive, span } = scalar {
+                // The tag wraps the scalar's JSON encoding, including a string's own quotes.
+                let encoded = match primitive {
+                    PrimitiveKind::Integer | PrimitiveKind::Number => "1",
+                    PrimitiveKind::Decimal => "1.0",
+                    PrimitiveKind::Boolean => "true",
+                    PrimitiveKind::String => r#""value""#,
+                };
+                *scalar = TypeReference::Literal {
+                    primitive: PrimitiveKind::String,
+                    literal_value: encoded.into(),
+                    span: span.clone(),
+                };
+            }
+        }
+        self.names.into_iter().map(|(name, source_name)| Field {
+            name,
+            source_name,
+            optional: self.optional,
+            span: span(node),
+            annotations: self.annotations.clone(),
+            type_reference: field_type.clone(),
+        }).collect()
+    }
+}
+
+// None skips the declaration; an empty name list promotes an unnamed embedded field.
+pub(crate) fn go_json_field_source_name(
+    node: Node<'_>,
+    source_bytes: &[u8],
+    annotations: Vec<Annotation>,
+) -> Option<GoJsonFieldNames> {
+    let tag = annotations.iter().find(|annotation| annotation.name == "json")
+        .and_then(|annotation| annotation.text.strip_prefix("json:"))
+        .and_then(decode_go_string)
+        .unwrap_or_default();
+    if tag == "-" {
         return None;
     }
-    if json_name.is_empty() {
-        return Some(default_go_json_field_name(default_source_name));
+    let mut parts = tag.split(',');
+    let rename = parts.next().filter(|name| !name.is_empty() && name.chars().all(|c| {
+        c.is_alphanumeric() || "!#$%&()*+-./:;<=>?@[]^_{|}~ ".contains(c)
+    }));
+    let mut optional = false;
+    let mut quoted = false;
+    for option in parts {
+        match option {
+            "omitempty" | "omitzero" => optional = true,
+            "string" => quoted = true,
+            _ => {}
+        }
     }
-    Some(json_name.to_string())
+
+    let identifiers = named_children_of_kind(node, "field_identifier");
+    let mut names = Vec::new();
+    if identifiers.is_empty() {
+        if let Some(json_name) = rename {
+            let type_node = node.child_by_field_name("type")?;
+            let base = type_node.child_by_field_name("type").unwrap_or(type_node);
+            names.push((last_path_segment(text(base, source_bytes)), json_name.to_string()));
+        }
+    } else {
+        for identifier in identifiers {
+            let name = text(identifier, source_bytes);
+            if name.chars().next().is_some_and(char::is_uppercase) {
+                let source_name = rename.map(str::to_string).unwrap_or_else(|| default_go_json_field_name(name));
+                names.push((name.to_string(), source_name));
+            }
+        }
+        if names.is_empty() {
+            return None;
+        }
+    }
+    Some(GoJsonFieldNames { names, annotations, optional, quoted })
 }
 
 fn default_go_json_field_name(field_name: &str) -> String {
@@ -347,15 +440,74 @@ fn default_go_json_field_name(field_name: &str) -> String {
     characters.into_iter().collect()
 }
 
-fn normalize_go_tag_text(raw_text: &str) -> String {
-    let trimmed = raw_text.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('`') && trimmed.ends_with('`') {
-        return trimmed[1..trimmed.len() - 1].to_string();
+// Go permits byte escapes (including octal) as well as Unicode code points.
+fn decode_go_string(raw: &str) -> Option<String> {
+    let mut input = raw.strip_prefix('"')?.strip_suffix('"')?.as_bytes();
+    let mut decoded = Vec::with_capacity(input.len());
+    while let Some((&byte, rest)) = input.split_first() {
+        input = rest;
+        if byte != b'\\' {
+            decoded.push(byte);
+            continue;
+        }
+        let (&escape, rest) = input.split_first()?;
+        input = rest;
+        match escape {
+            b'"' | b'\\' => decoded.push(escape),
+            b'a' => decoded.push(7),
+            b'b' => decoded.push(8),
+            b'f' => decoded.push(12),
+            b'n' => decoded.push(b'\n'),
+            b'r' => decoded.push(b'\r'),
+            b't' => decoded.push(b'\t'),
+            b'v' => decoded.push(11),
+            b'x' | b'0'..=b'7' => {
+                let digits = std::str::from_utf8(input.get(..2)?).ok()?;
+                let radix = if escape == b'x' { 16 } else { 8 };
+                let prefix = if escape == b'x' { 0 } else { (escape - b'0').checked_mul(64)? };
+                decoded.push(prefix + u8::from_str_radix(digits, radix).ok()?);
+                input = &input[2..];
+            }
+            b'u' | b'U' => {
+                let len = if escape == b'u' { 4 } else { 8 };
+                let digits = std::str::from_utf8(input.get(..len)?).ok()?;
+                let ch = char::from_u32(u32::from_str_radix(digits, 16).ok()?)?;
+                decoded.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                input = &input[len..];
+            }
+            _ => return None,
+        }
     }
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        return trimmed[1..trimmed.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\");
-    }
-    trimmed.to_string()
+    String::from_utf8(decoded).ok()
+}
+
+#[cfg(all(test, feature = "language-grammars"))]
+#[test]
+fn go_json_string_tags_and_byte_slices_use_decodable_wire_literals() {
+    use crate::analyzer::analyze_source;
+    use crate::language::SupportedLanguage;
+
+    let result = analyze_source(SupportedLanguage::Go, r#"package p
+        type Root struct {
+            Age int `json:"age,string"`
+            Ratio float64 `json:",string"`
+            Enabled *bool `json:",string"`
+            Name string `json:",string"`
+            Data []byte
+            Bytes []uint8 `json:",string"`
+        }
+    "#).unwrap();
+    assert!(result.diagnostics.is_empty(), "{result:?}");
+    let fields = &result.declarations[0].fields;
+    let literal = |ty: &TypeReference, expected: &str| {
+        assert!(matches!(ty, TypeReference::Literal { primitive: PrimitiveKind::String, literal_value, .. }
+            if literal_value == expected), "{ty:?}");
+    };
+    literal(&fields[0].type_reference, "1");
+    literal(&fields[1].type_reference, "1.0");
+    let TypeReference::Nullable { wrapped_type, .. } = &fields[2].type_reference else { panic!("expected pointer") };
+    literal(wrapped_type, "true");
+    literal(&fields[3].type_reference, r#""value""#);
+    literal(&fields[4].type_reference, "AQ==");
+    literal(&fields[5].type_reference, "AQ==");
 }

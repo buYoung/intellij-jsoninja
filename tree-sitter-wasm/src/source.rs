@@ -2,10 +2,31 @@ use tree_sitter::Node;
 
 use crate::ir::Span;
 
+// WASI sched_yield is a cooperative checkpoint for the host running this instance.
+#[inline]
+pub(crate) fn checkpoint() {
+    #[cfg(target_os = "wasi")]
+    std::thread::yield_now();
+}
+
+#[inline]
+pub(crate) fn visit_node() {
+    #[cfg(target_os = "wasi")]
+    {
+        thread_local! { static VISITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+        let count = VISITS.get().wrapping_add(1);
+        VISITS.set(count);
+        if count % 1024 == 0 {
+            checkpoint();
+        }
+    }
+}
+
 pub fn text<'a>(
     node: Node<'_>,
     source_bytes: &'a [u8],
 ) -> &'a str {
+    visit_node();
     node.utf8_text(source_bytes).unwrap_or_default()
 }
 
@@ -29,12 +50,12 @@ pub fn span(node: Node<'_>) -> Span {
 
 pub fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
-    node.named_children(&mut cursor).collect()
+    node.named_children(&mut cursor).inspect(|_| visit_node()).collect()
 }
 
 pub fn children(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
-    node.children(&mut cursor).collect()
+    node.children(&mut cursor).inspect(|_| visit_node()).collect()
 }
 
 pub fn first_named_child_of_kind<'a>(

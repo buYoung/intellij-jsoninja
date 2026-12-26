@@ -68,7 +68,7 @@ import com.intellij.ui.awt.RelativePoint
 class GenerateSchemaJsonTabView(
     private val project: Project,
     private val initialConfig: JsonGenerationConfig,
-    private val initialSchemaUrlText: String = "",
+    initialUrlInput: SchemaUrlInput = SchemaUrlInput(),
 ) {
     private val viewDisposable = Disposer.newDisposable("GenerateSchemaJsonTabView")
     private lateinit var schemaEditor: EditorTextField
@@ -112,8 +112,9 @@ class GenerateSchemaJsonTabView(
     private lateinit var outputFormatComment: JEditorPane
     private lateinit var outputFormatCommentRow: Row
     private var schemaUrlSuggestionPopup: JBPopup? = null
-    private var selectedSchemaStoreCatalogItem: SchemaStoreCatalogItem? = null
-    private var hasPendingSchemaStoreSelectionLoad = false
+    var schemaUrlInput: SchemaUrlInput = initialUrlInput
+        private set
+    private var isApplyingSchemaSource = false
     private var schemaUrlSuggestionItems: List<SchemaUrlComboBoxItem> = emptyList()
     private var isUpdatingSchemaUrlEditorText = false
     private var isDisposed = false
@@ -123,7 +124,7 @@ class GenerateSchemaJsonTabView(
     private var onLoadSchemaFromUrlRequestedCallback: (() -> Unit)? = null
     private var onLoadSchemaFromFileRequestedCallback: (() -> Unit)? = null
     private var onLoadSchemaFromTabRequestedCallback: (() -> Unit)? = null
-    private var onSchemaSourceReplacedCallback: (() -> Unit)? = null
+    private var onSchemaEditedCallback: ((Boolean) -> Unit)? = null
     private var onOptionsChangedCallback: (() -> Unit)? = null
 
     val component: DialogPanel = createComponent()
@@ -158,8 +159,8 @@ class GenerateSchemaJsonTabView(
         onLoadSchemaFromTabRequestedCallback = callback
     }
 
-    fun setOnSchemaSourceReplaced(callback: () -> Unit) {
-        onSchemaSourceReplacedCallback = callback
+    fun setOnSchemaEdited(callback: (isReplacement: Boolean) -> Unit) {
+        onSchemaEditedCallback = callback
     }
 
     fun getSchemaText(): String = schemaEditor.text
@@ -181,7 +182,9 @@ class GenerateSchemaJsonTabView(
         return schemaUrlSearchField.textEditor.text
     }
 
-    fun setSchemaUrlEditorText(schemaUrlText: String) {
+    private fun setSchemaUrlInput(input: SchemaUrlInput) {
+        schemaUrlInput = input
+        val schemaUrlText = input.text
         val editorComponent = schemaUrlSearchField.textEditor
         val currentCaretPosition = editorComponent.caretPosition
         isUpdatingSchemaUrlEditorText = true
@@ -195,26 +198,20 @@ class GenerateSchemaJsonTabView(
         }
     }
 
-    fun getSchemaUrlInputText(): String {
-        val editorText = getSchemaUrlEditorText().trim()
-        val selectedCatalogItem = selectedSchemaStoreCatalogItem
-        if (selectedCatalogItem != null && (editorText.isBlank() || editorText == selectedCatalogItem.name)) {
-            return selectedCatalogItem.url
-        }
-
-        return editorText
+    fun clearSchemaUrlInput() {
+        setSchemaUrlInput(SchemaUrlInput())
+        hideSchemaUrlSuggestionPopup()
+        schemaUrlSuggestionItems = emptyList()
     }
 
-    fun hasPendingSchemaStoreSelectionLoad(): Boolean = hasPendingSchemaStoreSelectionLoad
-
-    fun markSchemaStoreSelectionLoaded() {
-        if (selectedSchemaStoreCatalogItem != null) {
-            hasPendingSchemaStoreSelectionLoad = false
+    fun setSchemaEditorText(schemaText: String, fromUrl: Boolean) {
+        isApplyingSchemaSource = true
+        try {
+            setEditorTextAndRefreshCodeFolding(project, schemaEditor, schemaText)
+        } finally {
+            isApplyingSchemaSource = false
         }
-    }
-
-    fun setSchemaEditorText(schemaText: String) {
-        setEditorTextAndRefreshCodeFolding(project, schemaEditor, schemaText)
+        if (fromUrl) schemaUrlInput = schemaUrlInput.copy(isSelectionPending = false)
     }
 
     fun navigateToOffset(offset: Int) {
@@ -260,28 +257,9 @@ class GenerateSchemaJsonTabView(
         editorText: String,
         showPopupWhenAvailable: Boolean
     ) {
-        if (isDisposed) {
-            return
-        }
+        if (isDisposed || getSchemaUrlEditorText() != editorText) return
         this.schemaUrlSuggestionItems = schemaUrlSuggestionItems
         refreshSchemaUrlSuggestionList(schemaUrlSuggestionItems)
-
-        val selectedCatalogItem = selectedSchemaStoreCatalogItem
-        if (selectedCatalogItem != null && !containsCatalogEntryByUrl(selectedCatalogItem.url)) {
-            clearSelectedSchemaStoreCatalogItem()
-        }
-
-        val editorComponent = schemaUrlSearchField.textEditor
-        if (editorComponent.text != editorText) {
-            setSchemaUrlEditorText(editorText)
-            val activeSelectedCatalogItem = selectedSchemaStoreCatalogItem
-            if (activeSelectedCatalogItem != null &&
-                editorText.isNotBlank() &&
-                editorText != activeSelectedCatalogItem.name
-            ) {
-                clearSelectedSchemaStoreCatalogItem()
-            }
-        }
 
         if (showPopupWhenAvailable && shouldShowSchemaUrlSuggestions &&
             schemaUrlSearchField.textEditor.isFocusOwner && schemaUrlSuggestionItems.isNotEmpty()
@@ -307,27 +285,25 @@ class GenerateSchemaJsonTabView(
     private fun createComponent(): DialogPanel {
         Disposer.register(viewDisposable, urlLoadingIcon)
         schemaUrlSearchField = createSchemaUrlSearchField()
-        if (initialSchemaUrlText.isNotBlank()) {
-            setSchemaUrlEditorText(initialSchemaUrlText)
-        }
+        if (schemaUrlInput.text.isNotEmpty()) setSchemaUrlInput(schemaUrlInput)
         schemaUrlSuggestionList = createSchemaUrlSuggestionList()
         schemaEditor = createSchemaEditor()
-        schemaEditor.addDocumentListener(object : com.intellij.openapi.editor.event.DocumentListener {
+        schemaEditor.document.addDocumentListener(object : com.intellij.openapi.editor.event.DocumentListener {
+            private var isReplacement = false
+
             override fun beforeDocumentChange(event: com.intellij.openapi.editor.event.DocumentEvent) {
                 val selection = schemaEditor.editor?.selectionModel
                 val isEntireDocumentSelected = selection?.hasSelection() == true &&
                     selection.selectionStart == 0 && selection.selectionEnd == event.document.textLength
-                if (event.isWholeTextReplaced || isEntireDocumentSelected) {
-                    onSchemaSourceReplacedCallback?.invoke()
-                }
+                isReplacement = event.isWholeTextReplaced || isEntireDocumentSelected
             }
 
             override fun documentChanged(event: com.intellij.openapi.editor.event.DocumentEvent) {
-                if (event.document.textLength == 0) {
-                    onSchemaSourceReplacedCallback?.invoke()
+                if (!isApplyingSchemaSource && !isDisposed) {
+                    onSchemaEditedCallback?.invoke(isReplacement || event.document.textLength == 0)
                 }
             }
-        })
+        }, viewDisposable)
 
         val schemaSourceToolbar = createSchemaSourceToolbar()
         val urlErrorPanel = createUrlErrorPanel()
@@ -489,20 +465,12 @@ class GenerateSchemaJsonTabView(
     }
 
     private fun handleSchemaUrlEditorTextChanged() {
-        if (isUpdatingSchemaUrlEditorText) {
-            return
-        }
+        if (isUpdatingSchemaUrlEditorText || isDisposed) return
 
-        val editorText = getSchemaUrlEditorText().trim()
-        shouldShowSchemaUrlSuggestions = schemaUrlSearchField.textEditor.isFocusOwner && editorText.isNotBlank()
-        if (!shouldShowSchemaUrlSuggestions) {
-            hideSchemaUrlSuggestionPopup()
-        }
-        val selectedCatalogItem = selectedSchemaStoreCatalogItem
-        if (selectedCatalogItem != null && editorText.isNotBlank() && editorText != selectedCatalogItem.name) {
-            clearSelectedSchemaStoreCatalogItem()
-        }
-
+        schemaUrlInput = SchemaUrlInput(getSchemaUrlEditorText())
+        hideSchemaUrlSuggestionPopup()
+        schemaUrlSuggestionItems = emptyList()
+        shouldShowSchemaUrlSuggestions = schemaUrlSearchField.textEditor.isFocusOwner && schemaUrlInput.text.isNotBlank()
         onSchemaUrlInputChangedCallback?.invoke()
     }
 
@@ -599,10 +567,10 @@ class GenerateSchemaJsonTabView(
             return false
         }
 
-        selectedSchemaStoreCatalogItem = schemaUrlSuggestionItem.schemaStoreCatalogItem
-        hasPendingSchemaStoreSelectionLoad = true
-        setSchemaUrlEditorText(schemaUrlSuggestionItem.schemaStoreCatalogItem.name)
+        val item = schemaUrlSuggestionItem.schemaStoreCatalogItem
+        setSchemaUrlInput(SchemaUrlInput(item.name, item, isSelectionPending = true))
         hideSchemaUrlSuggestionPopup()
+        onSchemaUrlInputChangedCallback?.invoke()
         onLoadSchemaFromUrlRequestedCallback?.invoke()
         return true
     }
@@ -611,7 +579,7 @@ class GenerateSchemaJsonTabView(
         if (isSchemaUrlSuggestionPopupVisible() && applySelectedSchemaUrlSuggestion()) {
             return true
         }
-        if (getSchemaUrlInputText().isNotBlank()) {
+        if (schemaUrlInput.url.isNotBlank()) {
             onLoadSchemaFromUrlRequestedCallback?.invoke()
             return true
         }
@@ -648,18 +616,6 @@ class GenerateSchemaJsonTabView(
         val nextIndex = selectableIndices[nextPosition]
         schemaUrlSuggestionList.selectedIndex = nextIndex
         schemaUrlSuggestionList.ensureIndexIsVisible(nextIndex)
-    }
-
-    private fun clearSelectedSchemaStoreCatalogItem() {
-        selectedSchemaStoreCatalogItem = null
-        hasPendingSchemaStoreSelectionLoad = false
-    }
-
-    private fun containsCatalogEntryByUrl(schemaUrl: String): Boolean {
-        return schemaUrlSuggestionItems.any { schemaUrlSuggestionItem ->
-            schemaUrlSuggestionItem is SchemaUrlComboBoxItem.CatalogEntry &&
-                schemaUrlSuggestionItem.schemaStoreCatalogItem.url == schemaUrl
-        }
     }
 
     private fun selectFirstSelectableSuggestion() {
@@ -734,13 +690,10 @@ class GenerateSchemaJsonTabView(
     }
 
     private fun createSchemaEditor(): EditorTextField {
-        val initialSchemaText = initialConfig.schemaText.ifBlank {
-            LocalizationBundle.message("dialog.generate.json.schema.placeholder")
-        }
         return EditorTextFieldFactory.createJsonField(
             project,
             fileExtension = "json",
-            initialText = initialSchemaText,
+            initialText = initialConfig.schemaText,
             placeholderText = LocalizationBundle.message("dialog.generate.json.schema.editor.comment"),
             preferredSize = JBUI.size(580, 280),
             shouldApplyEditorColors = true,

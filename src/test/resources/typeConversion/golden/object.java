@@ -1,6 +1,6 @@
 import java.util.List;
 
-public class RootAddres {
+class RootAddres {
     private String zipCode;
 
     public String getZipCode() {

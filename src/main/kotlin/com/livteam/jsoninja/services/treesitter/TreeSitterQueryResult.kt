@@ -3,6 +3,7 @@ package com.livteam.jsoninja.services.treesitter
 import com.fasterxml.jackson.core.JsonFactory
 import com.fasterxml.jackson.core.JsonParser
 import com.fasterxml.jackson.core.JsonToken
+import com.fasterxml.jackson.core.util.JsonParserDelegate
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.livteam.jsoninja.model.typeConversion.TypeAnalysisDiagnostic
 import com.livteam.jsoninja.model.typeConversion.TypeAnalysisResult
@@ -38,13 +39,17 @@ data class WasmDeclaration(
     val enumValues: List<WasmEnumValue>,
     val aliasedType: WasmTypeReference?,
     val enumLiteralValues: List<TypeEnumValue> = emptyList(),
+    val typeParameters: List<String> = emptyList(),
 ) {
     fun toDomainModel(): TypeDeclaration {
+        val namedSuperTypes = superTypes.mapNotNull { it.toDomainModel() as? TypeReference.Named }
         return TypeDeclaration(
             name = name,
             declarationKind = kind.toDeclarationKind(),
             fields = fields.map(WasmField::toDomainModel),
-            superTypeNames = superTypes.mapNotNull(WasmTypeReference::toSuperTypeName),
+            superTypeNames = namedSuperTypes.map(TypeReference.Named::name),
+            superTypes = namedSuperTypes,
+            typeParameters = typeParameters,
             enumValues = enumValues.map(WasmEnumValue::name),
             aliasedTypeReference = aliasedType?.toDomainModel(),
             enumLiteralValues = enumLiteralValues,
@@ -103,6 +108,7 @@ sealed interface WasmTypeReference {
 
 data class WasmPrimitiveTypeReference(
     val primitive: String,
+    val literalValue: String? = null,
 ) : WasmTypeReference {
     override fun toDomainModel(): TypeReference {
         return TypeReference.Primitive(
@@ -113,14 +119,21 @@ data class WasmPrimitiveTypeReference(
                 "boolean" -> TypePrimitiveKind.BOOLEAN
                 else -> TypePrimitiveKind.NUMBER
             },
+            literalValue = literalValue,
         )
     }
 }
 
 data class WasmNamedTypeReference(
     val name: String,
+    val typeArguments: List<WasmTypeReference> = emptyList(),
+    val isTypeParameter: Boolean = false,
 ) : WasmTypeReference {
-    override fun toDomainModel(): TypeReference = TypeReference.Named(name)
+    override fun toDomainModel(): TypeReference.Named = TypeReference.Named(
+        name = name,
+        typeArguments = typeArguments.map(WasmTypeReference::toDomainModel),
+        isTypeParameter = isTypeParameter,
+    )
 }
 
 data class WasmListTypeReference(
@@ -181,9 +194,18 @@ object TreeSitterQueryResult {
     internal fun parseUtf8Bytes(
         jsonBytes: ByteArray,
         enumValueMapper: ObjectMapper,
+        checkCancellation: () -> Unit = {},
     ): AnalysisOutput {
         return strictJsonFactory.createParser(jsonBytes).use { parser ->
-            parseFromStream(parser, enumValueMapper)
+            val cancellableParser = object : JsonParserDelegate(parser) {
+                private var tokens = 0
+
+                override fun nextToken(): JsonToken? {
+                    if (++tokens % 1024 == 0) checkCancellation()
+                    return super.nextToken()
+                }
+            }
+            parseFromStream(cancellableParser, enumValueMapper)
         }
     }
 
@@ -295,6 +317,7 @@ object TreeSitterQueryResult {
 
         var name = ""
         var kind = "class"
+        var typeParameters: List<String> = emptyList()
         var superTypes: List<WasmTypeReference> = emptyList()
         var fields: List<WasmField> = emptyList()
         var enumValues: List<WasmEnumValue> = emptyList()
@@ -308,19 +331,8 @@ object TreeSitterQueryResult {
             when (fieldName) {
                 "name" -> name = readScalarString(parser, valueToken, "")
                 "kind" -> kind = readScalarString(parser, valueToken, "class")
-                "super_types" -> {
-                    if (valueToken == JsonToken.START_ARRAY) {
-                        val list = mutableListOf<WasmTypeReference>()
-                        while (true) {
-                            val itemToken = parser.nextToken()
-                            if (itemToken == null || itemToken == JsonToken.END_ARRAY) break
-                            list += parseTypeReference(parser)
-                        }
-                        superTypes = list
-                    } else {
-                        parser.skipChildren()
-                    }
-                }
+                "type_parameters" -> typeParameters = parseArray(parser, ::parseTypeParameterName)
+                "super_types" -> superTypes = parseArray(parser, ::parseTypeReference)
                 "fields" -> {
                     if (valueToken == JsonToken.START_ARRAY) {
                         val list = mutableListOf<WasmField>()
@@ -358,10 +370,39 @@ object TreeSitterQueryResult {
             name = name,
             kind = kind,
             superTypes = superTypes,
+            typeParameters = typeParameters,
             fields = fields,
             enumValues = enumValues,
             aliasedType = aliasedType,
         )
+    }
+
+    private inline fun <T> parseArray(parser: JsonParser, parseItem: (JsonParser) -> T): List<T> {
+        if (parser.currentToken != JsonToken.START_ARRAY) {
+            parser.skipChildren()
+            return emptyList()
+        }
+        val items = mutableListOf<T>()
+        while (true) {
+            val token = parser.nextToken() ?: break
+            if (token == JsonToken.END_ARRAY) break
+            items += parseItem(parser)
+        }
+        return items
+    }
+
+    private fun parseTypeParameterName(parser: JsonParser): String {
+        if (parser.currentToken != JsonToken.START_OBJECT) {
+            parser.skipChildren()
+            return ""
+        }
+        var name = ""
+        while (parser.nextToken() == JsonToken.FIELD_NAME) {
+            val fieldName = parser.currentName()
+            val valueToken = parser.nextToken() ?: break
+            if (fieldName == "name") name = readScalarString(parser, valueToken, "") else parser.skipChildren()
+        }
+        return name
     }
 
     private fun parseEnumValue(parser: JsonParser): WasmEnumValue {
@@ -467,7 +508,10 @@ object TreeSitterQueryResult {
 
         var kind = "unknown"
         var primitive = "number"
+        var literalValue: String? = null
         var name = "Any"
+        var typeArguments: List<WasmTypeReference> = emptyList()
+        var isTypeParameter = false
         var elementType: WasmTypeReference? = null
         var keyType: WasmTypeReference? = null
         var valueType: WasmTypeReference? = null
@@ -484,24 +528,15 @@ object TreeSitterQueryResult {
             when (fieldName) {
                 "kind" -> kind = readScalarString(parser, valueToken, "unknown")
                 "primitive" -> primitive = readScalarString(parser, valueToken, "number")
+                "literal_value" -> literalValue = readNullableScalarString(parser, valueToken)
                 "name" -> name = readScalarString(parser, valueToken, "Any")
+                "type_arguments" -> typeArguments = parseArray(parser, ::parseTypeReference)
+                "is_type_parameter" -> isTypeParameter = readBooleanValue(parser, valueToken)
                 "element_type" -> elementType = parseTypeReference(parser)
                 "key_type" -> keyType = parseTypeReference(parser)
                 "value_type" -> valueType = parseTypeReference(parser)
                 "wrapped_type" -> wrappedType = parseTypeReference(parser)
-                "members" -> {
-                    if (valueToken == JsonToken.START_ARRAY) {
-                        val list = mutableListOf<WasmTypeReference>()
-                        while (true) {
-                            val itemToken = parser.nextToken()
-                            if (itemToken == null || itemToken == JsonToken.END_ARRAY) break
-                            list += parseTypeReference(parser)
-                        }
-                        members = list
-                    } else {
-                        parser.skipChildren()
-                    }
-                }
+                "members" -> members = parseArray(parser, ::parseTypeReference)
                 "fields" -> {
                     if (valueToken == JsonToken.START_ARRAY) {
                         val list = mutableListOf<WasmField>()
@@ -521,8 +556,8 @@ object TreeSitterQueryResult {
         }
 
         return when (kind) {
-            "primitive" -> WasmPrimitiveTypeReference(primitive = primitive)
-            "named" -> WasmNamedTypeReference(name = name)
+            "primitive", "literal" -> WasmPrimitiveTypeReference(primitive = primitive, literalValue = literalValue)
+            "named" -> WasmNamedTypeReference(name, typeArguments, isTypeParameter)
             "list" -> WasmListTypeReference(elementType = elementType ?: WasmUnknownTypeReference(""))
             "map" -> WasmMapTypeReference(
                 keyType = keyType ?: WasmUnknownTypeReference(""),

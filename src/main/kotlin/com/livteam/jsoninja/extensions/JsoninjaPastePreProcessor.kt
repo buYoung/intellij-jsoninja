@@ -11,6 +11,7 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.RawText
 import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.ex.util.EmptyEditorHighlighter
 import com.intellij.openapi.editor.highlighter.HighlighterIterator
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
@@ -58,7 +59,9 @@ class JsoninjaPastePreProcessor : CopyPastePreProcessor {
         val requestSequence = (document.getUserData(PASTE_FORMAT_SEQUENCE_KEY) ?: 0L) + 1L
         document.putUserData(PASTE_FORMAT_SEQUENCE_KEY, requestSequence)
 
-        if (text.isBlank() || isInsideStringOrComment(editor)) {
+        if (editor.caretModel.caretCount != 1 || shouldPreservePasteText(editor) ||
+            (text.length < SYNC_PROCESSING_THRESHOLD && text.isBlank())
+        ) {
             return text
         }
 
@@ -128,40 +131,47 @@ class JsoninjaPastePreProcessor : CopyPastePreProcessor {
                 if (document.getUserData(PASTE_FORMAT_SEQUENCE_KEY) != requestSequence) return@withContext
 
                 val pastedRange = editor.getUserData(EditorEx.LAST_PASTED_REGION) ?: return@withContext
-                if (pastedRange.startOffset < 0 || pastedRange.endOffset > document.textLength) return@withContext
-
-                val pastedSegment = document.immutableCharSequence.subSequence(
-                    pastedRange.startOffset,
-                    pastedRange.endOffset
-                )
-                if (!pastedSegment.contentEquals(originalText)) return@withContext
+                if (pastedRange.startOffset < 0 || pastedRange.length != originalText.length) return@withContext
 
                 CommandProcessor.getInstance().runUndoTransparentAction {
                     ApplicationManager.getApplication().runWriteAction {
                         if (project.isDisposed || editor.isDisposed) return@runWriteAction
                         if (document.getUserData(PASTE_FORMAT_SEQUENCE_KEY) != requestSequence) return@runWriteAction
-                        if (pastedRange.endOffset > document.textLength) return@runWriteAction
-
-                        val currentSegment = document.immutableCharSequence.subSequence(
-                            pastedRange.startOffset,
-                            pastedRange.endOffset
-                        )
-                        if (!currentSegment.contentEquals(originalText)) return@runWriteAction
-
-                        document.replaceString(pastedRange.startOffset, pastedRange.endOffset, formattedText)
-                        val newEndOffset = pastedRange.startOffset + formattedText.length
-                        editor.caretModel.moveToOffset(newEndOffset)
-                        editor.putUserData(
-                            EditorEx.LAST_PASTED_REGION,
-                            TextRange(pastedRange.startOffset, newEndOffset)
-                        )
+                        applyDeferredPaste(editor, pastedRange, originalText, formattedText)
                     }
                 }
             }
         }
     }
 
-    private fun isInsideStringOrComment(editor: Editor): Boolean {
+    internal fun applyDeferredPaste(editor: Editor, pastedRange: TextRange, originalText: String, formattedText: String) {
+        val document = editor.document
+        if (pastedRange.endOffset > document.textLength || !document.isWritable || editor.isViewer) {
+            return
+        }
+        // Do not replace text under a new selection or a caret moved into the pasted region.
+        val caret = editor.caretModel.currentCaret
+        if (editor.caretModel.caretCount != 1 || caret.hasSelection() ||
+            caret.offset in pastedRange.startOffset until pastedRange.endOffset
+        ) return
+        val followPasteEnd = caret.offset == pastedRange.endOffset
+
+        val currentSegment = document.immutableCharSequence.subSequence(
+            pastedRange.startOffset,
+            pastedRange.endOffset
+        )
+        if (!currentSegment.contentEquals(originalText)) return
+
+        document.replaceString(pastedRange.startOffset, pastedRange.endOffset, formattedText)
+        val newEndOffset = pastedRange.startOffset + formattedText.length
+        if (followPasteEnd) caret.moveToOffset(newEndOffset)
+        editor.putUserData(
+            EditorEx.LAST_PASTED_REGION,
+            TextRange(pastedRange.startOffset, newEndOffset)
+        )
+    }
+
+    private fun shouldPreservePasteText(editor: Editor): Boolean {
         val document = editor.document
         val textLength = document.textLength
         if (textLength == 0) return false
@@ -173,11 +183,14 @@ class JsoninjaPastePreProcessor : CopyPastePreProcessor {
         if (selectionStart == 0 && selectionEnd == textLength) return false
         if (selectionStart <= 0) return false
 
+        // Fast mode deliberately removes token information for very long lines and huge documents.
+        val highlighter = editor.highlighter
+        if (highlighter is EmptyEditorHighlighter) return true
         val probeOffset = (selectionStart - 1).coerceIn(0, textLength - 1)
-        val iterator = editor.highlighter.createIterator(probeOffset)
-        if (iterator.atEnd()) return false
+        val iterator = highlighter.createIterator(probeOffset)
+        if (iterator.atEnd()) return true
 
-        val tokenType = iterator.tokenType
+        val tokenType = iterator.tokenType ?: return true
         val chars = document.immutableCharSequence
 
         if (isStringToken(tokenType)) {

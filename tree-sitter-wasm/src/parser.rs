@@ -25,8 +25,18 @@ pub fn parse_text(
     source_code: &str,
 ) -> WasmResult<Tree> {
     let mut parser = create_configured_parser(language)?;
+    let bytes = source_code.as_bytes();
+    let mut ticks = 0u32;
+    let mut progress = |_: &tree_sitter::ParseState| {
+        ticks = ticks.wrapping_add(1);
+        if ticks % 8 == 0 {
+            crate::source::checkpoint();
+        }
+        false
+    };
+    let options = tree_sitter::ParseOptions::new().progress_callback(&mut progress);
     parser
-        .parse(source_code, None)
+        .parse_with_options(&mut |offset, _| bytes.get(offset..).unwrap_or_default(), None, Some(options))
         .ok_or_else(|| {
             WasmRuntimeError::new(
                 WasmErrorCode::ParseFailed,

@@ -56,6 +56,7 @@ class RandomJsonDataCreator(
         checkCancellation()
         val writer = if (prettyPrint) mapper.writerWithDefaultPrettyPrinter() else mapper.writer()
         val json = writer.without(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS).writeValueAsString(data)
+        checkCancellation()
         return if (config.isJson5 && prettyPrint) {
             addJson5Features(json, valueRandom, checkCancellation)
         } else {
@@ -63,9 +64,9 @@ class RandomJsonDataCreator(
         }
     }
 
-    fun applyJson5Features(jsonString: String): String {
+    fun applyJson5Features(jsonString: String, checkCancellation: () -> Unit = {}): String {
         val random = Random(Random.nextLong())
-        return addJson5Features(jsonString, random) {}
+        return addJson5Features(jsonString, random, checkCancellation)
     }
 
     /**
@@ -76,42 +77,30 @@ class RandomJsonDataCreator(
         random: Random,
         checkCancellation: () -> Unit,
     ): String {
-        val lines = jsonString.lines().toMutableList()
-        val result = mutableListOf<String>()
+        checkCancellation()
+        val lines = jsonString.lineSequence().iterator()
+        val result = StringBuilder(jsonString.length)
+            .append("// Generated JSON5 Data\n")
+            .append("// Supports comments, trailing commas, and unquoted keys")
 
-        // 상단에 JSON5 주석 추가
-        result.add("// Generated JSON5 Data")
-        result.add("// Supports comments, trailing commas, and unquoted keys")
-
-        for (i in lines.indices) {
+        var line = lines.next()
+        while (true) {
             checkCancellation()
-            val line = lines[i]
+            val next = if (lines.hasNext()) lines.next() else null
             val trimmed = line.trim()
-
-            // 객체나 배열의 마지막 요소에 trailing comma 추가
-            if (i < lines.size - 1) {
-                val nextTrimmed = lines[i + 1].trim()
-                // 값이 무엇이든(문자열, 숫자, 불리언, null, 객체/배열 등) 닫는 괄호 앞이면 쉼표 추가
-                // 단, 여는 괄호 바로 뒤에 닫는 괄호가 오는 빈 객체/배열인 경우는 제외
-                if ((nextTrimmed.startsWith("}") || nextTrimmed.startsWith("]"))
-                    && !trimmed.endsWith(",")
-                    && !trimmed.endsWith("{")
-                    && !trimmed.endsWith("[")
-                ) {
-                    result.add(line + ",")
-                    continue
-                }
+            val nextToken = next?.firstOrNull { !it.isWhitespace() }
+            result.append('\n').append(line)
+            if ((nextToken == '}' || nextToken == ']') &&
+                !trimmed.endsWith(",") && !trimmed.endsWith("{") && !trimmed.endsWith("[")
+            ) {
+                result.append(',')
+            } else if (trimmed.contains(":") && random.nextDouble() < 0.15) {
+                result.append("  // ").append(generateRandomComment(random))
             }
-
-            // 일부 속성에 인라인 주석 추가 (랜덤하게)
-            if (trimmed.contains(":") && random.nextDouble() < 0.15) {
-                result.add("$line  // ${generateRandomComment(random)}")
-            } else {
-                result.add(line)
-            }
+            line = next ?: break
         }
-
-        return result.joinToString("\n")
+        checkCancellation()
+        return result.toString()
     }
 
     /**

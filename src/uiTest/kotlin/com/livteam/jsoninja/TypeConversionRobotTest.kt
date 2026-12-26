@@ -124,12 +124,90 @@ class TypeConversionRobotTest {
         }
     }
 
-    private fun openConversionDialog() {
-        val sample = Path.of("build/ui-test-project/sample.json").toAbsolutePath().toString().replace("\\", "\\\\").replace("'", "\\'")
-        robot.runJs("""
+    @Test fun editorConversionSeedsTheDialogAndInsertsOnlyAtTheTarget() {
+        waitUntil("UI test project") {
+            robot.callJs<Boolean>("com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects().length > 0")
+        }
+        val directory = Path.of("build/ui-test-project").toAbsolutePath()
+        val prefix = """{"left":1,"result":"""
+        val suffix = ""","right":2}"""
+        for (selected in listOf(false, true)) {
+            val path = Files.createTempFile(directory, "insert-", ".json")
+            val seed = if (selected) "0" else ""
+            val original = prefix + seed + suffix
+            Files.writeString(path, original)
+            try {
+                openConversionDialog(path, prefix.length, seed.length)
+                val dialog = robot.find<ComponentFixture>(byXpath("//div[@title='Convert JSON and Type']"), Duration.ofSeconds(20))
+                try {
+                    dialog.runJs("global.put('insertDialog', component);", true)
+                    if (selected) {
+                        val input = dialog.callJs<String>(FIND_PREVIEW + "String(find(component, 'JsonEditorView').getEditor().getText());", true)
+                        assertEquals(seed, input)
+                    }
+                    dialog.runJs(FIND_PREVIEW + """
+                        find(component, 'JBTabbedPane').setSelectedIndex(1);
+                        var languages = find(find(component, 'LanguageSelectorComponent'), 'ComboBox');
+                        for (var i=0; i<languages.getItemCount(); i++) {
+                            if (String(languages.getItemAt(i).name()) == 'TYPESCRIPT') languages.setSelectedIndex(i);
+                        }
+                        var input = find(component, 'CodeInputPanel');
+                        var application = com.intellij.openapi.application.ApplicationManager.getApplication();
+                        application.invokeLater(new java.lang.Runnable({run: function() {
+                            input.setText('interface Payload { code: 42; status: "ok"; }');
+                        }}), com.intellij.openapi.application.ModalityState.stateForComponent(component));
+                    """.trimIndent(), true)
+                    val insert = "var insert = find(component, 'JBOptionButton', 'Insert to Editor') || find(component, 'JButton', 'Insert to Editor');"
+                    waitUntil("enabled insertion of generated JSON") {
+                        dialog.callJs<Boolean>(FIND_PREVIEW + insert + "field != null && insert != null && insert.isEnabled() && String(field.getText()).indexOf('42') >= 0;", true)
+                    }
+                    val preview = dialog.callJs<String>(FIND_PREVIEW + "String(field.getText());", true)
+                    assertTrue(preview.contains("\"ok\""))
+                    dialog.runJs(FIND_PREVIEW + insert + """
+                        com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater(new java.lang.Runnable({
+                            run: function() { insert.doClick(); }
+                        }), com.intellij.openapi.application.ModalityState.stateForComponent(component));
+                    """.trimIndent(), true)
+                    waitUntil("inserted JSON and closed dialog") {
+                        robot.callJs<Boolean>("!global.get('insertDialog').isShowing();", true)
+                    }
+                    val result = robot.callJs<String>("String(global.get('insertEditor').getDocument().getText());", true)
+                    assertEquals(prefix + preview + suffix, result)
+                } finally {
+                    robot.runJs("""
+                        var window = global.remove('insertDialog');
+                        if (window != null && window.isShowing()) window.dispatchEvent(new java.awt.event.WindowEvent(window, java.awt.event.WindowEvent.WINDOW_CLOSING));
+                    """.trimIndent(), true)
+                }
+            } finally {
+                onNonModalEdt("""
+                    var fileEditor = global.remove('insertEditor');
+                    if (fileEditor != null) {
+                        var files = com.intellij.openapi.fileEditor.FileDocumentManager.getInstance();
+                        com.intellij.openapi.fileEditor.FileEditorManager.getInstance(fileEditor.getProject()).closeFile(files.getFile(fileEditor.getDocument()));
+                    }
+                """.trimIndent())
+                Files.deleteIfExists(path)
+            }
+        }
+    }
+
+    private fun openConversionDialog(
+        path: Path = Path.of("build/ui-test-project/sample.json"),
+        offset: Int? = null,
+        selectedLength: Int = 0,
+    ) {
+        val sample = path.toAbsolutePath().toString().replace("\\", "\\\\").replace("'", "\\'")
+        val prepareTarget = if (offset == null) "" else """
+            global.put('insertEditor', editor);
+            editor.getCaretModel().moveToOffset($offset);
+            editor.getSelectionModel().setSelection($offset, ${offset + selectedLength});
+        """.trimIndent()
+        onNonModalEdt("""
             var project = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects()[0];
             var file = com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshAndFindFileByPath('$sample');
             var editor = com.intellij.openapi.fileEditor.FileEditorManager.getInstance(project).openTextEditor(new com.intellij.openapi.fileEditor.OpenFileDescriptor(project, file), true);
+            $prepareTarget
             var context = new com.intellij.openapi.actionSystem.DataContext({ getData: function(id) {
                 if (id == 'project') return project;
                 if (id == 'editor') return editor;
@@ -137,8 +215,8 @@ class TypeConversionRobotTest {
             }});
             var event = com.intellij.openapi.actionSystem.AnActionEvent.createFromDataContext('UI_TEST', null, context);
             var action = com.intellij.openapi.actionSystem.ActionManager.getInstance().getAction('com.livteam.jsoninja.action.TypeConversionAction');
-            com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater(new java.lang.Runnable({run: function() { action.actionPerformed(event); }}));
-        """.trimIndent(), true)
+            action.actionPerformed(event);
+        """.trimIndent())
     }
 
     private fun assertLiveFieldColor(dialog: ComponentFixture, prefix: String, keyName: String) {
@@ -253,11 +331,16 @@ class TypeConversionRobotTest {
         """.trimIndent())
     }
 
-    private fun runWriteAction(script: String) {
+    private fun runWriteAction(script: String) = onNonModalEdt("""
+        application.runWriteAction(new java.lang.Runnable({run: function() { $script }}));
+    """.trimIndent())
+
+    // Remote Robot's generic EDT callback uses ModalityState.any(), which cannot refresh the VFS.
+    private fun onNonModalEdt(script: String) {
         robot.runJs("""
             var application = com.intellij.openapi.application.ApplicationManager.getApplication();
             application.invokeAndWait(new java.lang.Runnable({run: function() {
-                application.runWriteAction(new java.lang.Runnable({run: function() { $script }}));
+                $script
             }}), com.intellij.openapi.application.ModalityState.nonModal());
         """.trimIndent())
     }

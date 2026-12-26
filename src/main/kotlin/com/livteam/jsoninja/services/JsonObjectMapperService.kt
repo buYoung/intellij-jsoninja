@@ -2,6 +2,7 @@ package com.livteam.jsoninja.services
 
 import com.fasterxml.jackson.core.JsonFactory
 import com.fasterxml.jackson.core.JsonFactoryBuilder
+import com.fasterxml.jackson.core.JsonParser
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.core.json.JsonReadFeature
 import com.fasterxml.jackson.databind.DeserializationFeature
@@ -56,9 +57,20 @@ class JsonObjectMapperService {
      * Validates that [content] contains exactly one complete JSON or JSON5 value with no trailing tokens.
      * Rejects empty, whitespace-only, BOM-only, and comment-only inputs.
      */
-    internal fun isValidJsonTokenStream(content: String): Boolean {
+    internal fun isValidJsonTokenStream(content: String): Boolean = validateTokenStream(content, false)
+
+    /** Strict duplicate detection is confined to this parser, never enabled on the shared mappers. */
+    internal fun hasDuplicateKeys(content: String): Boolean {
+        val replacement = TemplatePlaceholderSupport.extractAndReplaceValuePlaceholders(content)
+        if (!replacement.isSuccessful) return false
+        val text = replacement.replacedText
+        // A strict parse failure is only a duplicate if the document is otherwise valid.
+        return !validateTokenStream(text, true) && isValidJsonTokenStream(text)
+    }
+
+    private fun validateTokenStream(content: String, rejectDuplicates: Boolean): Boolean {
         val standardResult = try {
-            validateTokenStream(standardJsonFactory, content)
+            validateTokenStream(standardJsonFactory, content, rejectDuplicates)
         } catch (_: JsonProcessingException) {
             null
         }
@@ -67,14 +79,15 @@ class JsonObjectMapperService {
         }
 
         return try {
-            validateTokenStream(objectMapper.factory, content)
+            validateTokenStream(objectMapper.factory, content, rejectDuplicates)
         } catch (_: JsonProcessingException) {
             false
         }
     }
 
-    private fun validateTokenStream(factory: JsonFactory, content: String): Boolean {
+    private fun validateTokenStream(factory: JsonFactory, content: String, rejectDuplicates: Boolean): Boolean {
         return factory.createParser(content).use { parser ->
+            if (rejectDuplicates) parser.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             if (parser.nextToken() == null) return false
             parser.skipChildren()
             parser.nextToken() == null

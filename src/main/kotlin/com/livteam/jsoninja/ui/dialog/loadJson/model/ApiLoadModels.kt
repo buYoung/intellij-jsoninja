@@ -29,5 +29,9 @@ data class ApiLoadRequest(
     val basicPassword: String,
     val bearerToken: String,
     val requestBodyText: String,
-    val headers: List<ApiHeaderEntry> = emptyList()
-)
+    val headers: List<ApiHeaderEntry> = emptyList(),
+    val followRedirects: Boolean = true,
+) {
+    val hasAuthorizationHeader: Boolean
+        get() = headers.any { it.name.equals("Authorization", ignoreCase = true) }
+}

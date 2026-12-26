@@ -16,10 +16,18 @@ class OnboardingStateService : SimplePersistentStateComponent<OnboardingStateSer
 
     class State : BaseState() {
         var isWelcomeDialogSeen by property(false)
+        var isWelcomeNotificationSent by property(false)
     }
 
     val isWelcomeDialogSeen: Boolean
         get() = state.isWelcomeDialogSeen
+
+    val shouldShowWelcomeNotification: Boolean
+        get() = !isWelcomeDialogSeen && !state.isWelcomeNotificationSent
+
+    fun markWelcomeNotificationSent() {
+        state.isWelcomeNotificationSent = true
+    }
 
     fun markWelcomeDialogSeen() {
         state.isWelcomeDialogSeen = true

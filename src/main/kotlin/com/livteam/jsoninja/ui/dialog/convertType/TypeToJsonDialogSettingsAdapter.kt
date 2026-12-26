@@ -22,8 +22,8 @@ class TypeToJsonDialogSettingsAdapter(
         )
     }
 
-    fun save(config: TypeToJsonDialogConfig) {
-        settings.typeToJsonLastLanguage = config.language.name
+    fun save(config: TypeToJsonDialogConfig, saveLanguage: Boolean = true) {
+        if (saveLanguage) settings.typeToJsonLastLanguage = config.language.name
         settings.typeToJsonFieldsMode = config.propertyGenerationMode.name
         settings.typeToJsonIncludesNullableFieldWithNullValue = config.includesNullableFieldWithNullValue
         settings.typeToJsonUsesRealisticSampleData = config.usesRealisticSampleData

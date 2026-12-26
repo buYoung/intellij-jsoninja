@@ -1,27 +1,26 @@
 [versions]
 # libraries
 junit = "4.13.2"
-jackson-databind = "2.21.7"
-jackson-module-kotlin = "2.21.7"
+jackson2 = "2.21.10"
 jackson3-bom = "3.2.4"
 json-path = "3.0.0"
 jmespath-jackson = "0.6.0"
 jackson-jq = "1.6.5"
 datafaker = "2.7.0"
-json-schema-validator = "3.0.7"
+json-schema-validator = "3.0.9"
 chicory = "1.7.5"
 
 # plugins
 changelog = "2.5.0"
 intelliJPlatform = "2.20.1"
-kotlin = "2.4.20"
-kover = "0.9.9"
-qodana = "2026.2.1"
+kotlin = "2.4.21"
+kover = "0.9.11"
+qodana = "2026.3.4"
 
 [libraries]
 junit = { group = "junit", name = "junit", version.ref = "junit" }
-jacksonDatabind = {  group = "com.fasterxml.jackson.core", name = "jackson-databind", version.ref = "jackson-databind" }
-jacksonModuleKotlin = { group = "com.fasterxml.jackson.module", name = "jackson-module-kotlin", version.ref = "jackson-module-kotlin" }
+jacksonDatabind = {  group = "com.fasterxml.jackson.core", name = "jackson-databind", version.ref = "jackson2" }
+jacksonModuleKotlin = { group = "com.fasterxml.jackson.module", name = "jackson-module-kotlin", version.ref = "jackson2" }
 jackson3Bom = { group = "tools.jackson", name = "jackson-bom", version.ref = "jackson3-bom" }
 jsonPath = { group = "com.jayway.jsonpath", name = "json-path", version.ref = "json-path" }
 jmespathJackson = { group = "io.burt", name = "jmespath-jackson", version.ref = "jmespath-jackson" }

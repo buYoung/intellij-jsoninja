@@ -41,25 +41,65 @@ fn empty(node: Node<'_>, name: String, kind: DeclarationKind) -> Declaration {
 fn warning(code: &str, message: impl Into<String>, node: Node<'_>, owner: &str, diagnostics: &mut Vec<Diagnostic>) {
     diagnostics.push(Diagnostic::warning(code, message, Some(span(node)), Some(owner)));
 }
+fn is_dataclass_decorator(node: Node<'_>, source: &[u8]) -> bool {
+    let raw = text(node, source).trim_start_matches('@');
+    matches!(raw.split('(').next().map(str::trim), Some("dataclass" | "dataclasses.dataclass"))
+}
+
+fn has_default(value: Node<'_>, source: &[u8], is_dataclass: bool) -> bool {
+    if !is_dataclass { return true; }
+    if matches!(text(value, source), "MISSING" | "dataclasses.MISSING") { return false; }
+    if value.kind() != "call" || !value.child_by_field_name("function")
+        .is_some_and(|f| matches!(text(f, source), "field" | "dataclasses.field")) {
+        return true;
+    }
+    value.child_by_field_name("arguments").map(named_children).unwrap_or_default().iter().any(|arg| {
+        arg.kind() == "keyword_argument"
+            && arg.child_by_field_name("name").is_some_and(|n| matches!(text(n, source), "default" | "default_factory"))
+            && arg.child_by_field_name("value").is_some_and(|v| !matches!(text(v, source), "MISSING" | "dataclasses.MISSING"))
+    })
+}
+
+fn is_alias_expression(node: Node<'_>, depth: usize) -> bool {
+    if depth >= 64 { return false; }
+    let is_type = |child| is_alias_expression(child, depth + 1);
+    match node.kind() {
+        "identifier" => true,
+        "attribute" => node.child_by_field_name("object").is_some_and(is_type),
+        "string" | "none" => depth > 0,
+        "binary_operator" => node.child_by_field_name("operator").is_some_and(|op| op.kind() == "|")
+            && node.child_by_field_name("left").is_some_and(is_type)
+            && node.child_by_field_name("right").is_some_and(is_type),
+        "subscript" => {
+            let mut cursor = node.walk();
+            let valid = node.children_by_field_name("subscript", &mut cursor).all(is_type);
+            valid && node.child_by_field_name("value").is_some_and(is_type)
+        }
+        _ => false,
+    }
+}
+
 fn visit(node: Node<'_>, source: &[u8], typed_dict_names: &BTreeSet<String>, diagnostics: &mut Vec<Diagnostic>, out: &mut Vec<Declaration>) {
     match node.kind() {
         "module" | "expression_statement" => for child in named_children(node) { visit(child, source, typed_dict_names, diagnostics, out); },
         "decorated_definition" => if let Some(definition) = node.child_by_field_name("definition") {
-            if definition.kind() == "class_definition" {
-                for decorator in named_children(node).into_iter().filter(|n| n.kind() == "decorator") {
-                    let raw = text(decorator, source).trim_start_matches('@');
-                    if !matches!(raw.split('(').next(), Some("dataclass" | "dataclasses.dataclass")) {
-                        warning("python.decorator.unsupported", "Decorator behavior is not executed or used to invent fields.", decorator, text(definition.child_by_field_name("name").unwrap(), source), diagnostics);
-                    }
-                }
-                visit(definition, source, typed_dict_names, diagnostics, out);
-            }
+            visit(definition, source, typed_dict_names, diagnostics, out);
         },
         "class_definition" => {
             let name = node.child_by_field_name("name").map(|n| text_owned(n, source)).unwrap_or_default();
             let bases = node.child_by_field_name("superclasses").map(named_children).unwrap_or_default();
             let mut declaration = empty(node, name.clone(), DeclarationKind::Class);
             let is_typed_dict = typed_dict_names.contains(&name);
+            let mut is_dataclass = false;
+            if let Some(parent) = node.parent().filter(|n| n.kind() == "decorated_definition") {
+                for decorator in named_children(parent).into_iter().filter(|n| n.kind() == "decorator") {
+                    if is_dataclass_decorator(decorator, source) {
+                        is_dataclass = true;
+                    } else {
+                        warning("python.decorator.unsupported", "Decorator behavior is not executed or used to invent fields.", decorator, &name, diagnostics);
+                    }
+                }
+            }
             let is_total = totality(&bases, source, diagnostics, node, &name);
             if bases.iter().any(|b| matches!(text(*b, source), "Enum" | "IntEnum" | "enum.Enum" | "enum.IntEnum")) {
                 declaration.kind = DeclarationKind::TypeAlias;
@@ -80,7 +120,8 @@ fn visit(node: Node<'_>, source: &[u8], typed_dict_names: &BTreeSet<String>, dia
                             if wrapper(raw_type).as_deref() == Some("ClassVar") { continue; }
                             let optional = match wrapper(raw_type).as_deref() {
                                 Some("Required") => false, Some("NotRequired") => true,
-                                _ => if is_typed_dict { !is_total } else { assignment.child_by_field_name("right").is_some() },
+                                _ if is_typed_dict => !is_total,
+                                _ => assignment.child_by_field_name("right").is_some_and(|value| has_default(value, source, is_dataclass)),
                             };
                             let field_name = text_owned(key, source);
                             declaration.fields.push(Field { name: field_name.clone(), source_name: field_name, optional, span: span(assignment), annotations: vec![], type_reference: parse(ty, source, &BTreeSet::new(), diagnostics, Some(&name)) });
@@ -96,7 +137,10 @@ fn visit(node: Node<'_>, source: &[u8], typed_dict_names: &BTreeSet<String>, dia
             let name = text_owned(key, source);
             if right.kind() == "call" && right.child_by_field_name("function").is_some_and(|f| matches!(text(f, source), "TypedDict" | "typing.TypedDict")) {
                 out.push(functional_typed_dict(node, right, name, source, diagnostics));
-            } else if matches!(right.kind(), "subscript" | "binary_operator" | "identifier" | "attribute" | "none") || node.child_by_field_name("type").is_some_and(|t| matches!(text(t, source), "TypeAlias" | "typing.TypeAlias")) {
+            } else if node.child_by_field_name("type").map_or_else(
+                || is_alias_expression(right, 0),
+                |ty| matches!(text(ty, source), "TypeAlias" | "typing.TypeAlias"),
+            ) {
                 let mut declaration = empty(node, name.clone(), DeclarationKind::TypeAlias);
                 declaration.aliased_type = Some(parse(right, source, &BTreeSet::new(), diagnostics, Some(&name)));
                 out.push(declaration);
@@ -145,5 +189,52 @@ fn check_names(reference: &TypeReference, known: &BTreeSet<String>, owner: &str,
         TypeReference::Map { key_type, value_type, .. } => { check_names(key_type, known, owner, diagnostics); check_names(value_type, known, owner, diagnostics); }
         TypeReference::Union { members, .. } => for m in members { check_names(m, known, owner, diagnostics); },
         _ => {}
+    }
+}
+
+#[cfg(all(test, feature = "language-grammars"))]
+mod tests {
+    use crate::analyzer::analyze_source;
+    use crate::ir::TypeReference;
+    use crate::language::SupportedLanguage;
+
+    #[test]
+    fn python_value_assignments_are_not_root_candidates_but_static_aliases_survive() {
+        let source = r#"LIMIT = 2 * 3
+MASK = 1 | 4
+FIRST = data[0]
+DEFAULT: int = LIMIT
+EMPTY = None
+class Root:
+    value: int
+Items = list[Root] | None
+Alias: TypeAlias = "Root"
+"#;
+        let result = analyze_source(SupportedLanguage::Python, source).unwrap();
+        assert!(result.diagnostics.is_empty(), "{result:?}");
+        assert_eq!(result.declarations.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Root", "Items", "Alias"]);
+        assert!(matches!(result.declarations[1].aliased_type, Some(TypeReference::Nullable { .. })));
+        assert!(matches!(result.declarations[2].aliased_type, Some(TypeReference::Named { .. })));
+    }
+
+    #[test]
+    fn python_dataclass_field_calls_require_an_actual_default() {
+        let source = r#"@dataclasses.dataclass(frozen=True)
+class Root:
+    one: int = field()
+    two: str = dataclasses.field(repr=False)
+    three: int = field(default=dataclasses.MISSING)
+    four: str | None = field(default=None)
+    five: list[int] = field(default_factory=list)
+    six: bool = False
+class Plain:
+    value: int = field()
+"#;
+        let result = analyze_source(SupportedLanguage::Python, source).unwrap();
+        assert!(result.diagnostics.is_empty(), "{result:?}");
+        let fields = &result.declarations[0].fields;
+        assert_eq!(fields.iter().map(|f| f.optional).collect::<Vec<_>>(), [false, false, false, true, true, true]);
+        assert!(matches!(fields[3].type_reference, TypeReference::Nullable { .. }));
+        assert!(result.declarations[1].fields[0].optional);
     }
 }

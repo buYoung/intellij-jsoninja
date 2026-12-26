@@ -23,6 +23,7 @@ import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
 import com.intellij.ui.EditorTextField
 import com.livteam.jsoninja.services.JsoninjaCoroutineScopeService
+import java.util.PriorityQueue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -309,6 +310,8 @@ internal fun collectFoldRegions(
         .toList()
 }
 
+private data class RankedFoldRegion(val depth: Int, val region: ManualFoldRegion)
+
 internal fun collectJsonFoldRegions(text: CharSequence): List<ManualFoldRegion> {
     val length = text.length
     if (length < 3 || length > MAX_AUTO_FOLD_DOCUMENT_LENGTH) {
@@ -320,8 +323,10 @@ internal fun collectJsonFoldRegions(text: CharSequence): List<ManualFoldRegion> 
     var openLines = IntArray(stackCapacity)
     var openKinds = ByteArray(stackCapacity)
     var stackSize = 0
+    var openObjects = 0
 
-    val regions = ArrayList<ManualFoldRegion>()
+    val regions = ArrayList<RankedFoldRegion>()
+    var deepestFirst: PriorityQueue<RankedFoldRegion>? = null
     var currentLine = 0
     var index = 0
 
@@ -401,35 +406,42 @@ internal fun collectJsonFoldRegions(text: CharSequence): List<ManualFoldRegion> 
                 openOffsets[stackSize] = index
                 openLines[stackSize] = currentLine
                 openKinds[stackSize] = if (ch == '{') FOLD_KIND_OBJECT else FOLD_KIND_ARRAY
+                if (ch == '{') openObjects++
                 stackSize += 1
                 index += 1
             }
             '}', ']' -> {
                 val expectedKind = if (ch == '}') FOLD_KIND_OBJECT else FOLD_KIND_ARRAY
-                var matchIndex = stackSize - 1
-                while (matchIndex >= 0 && openKinds[matchIndex] != expectedKind) {
-                    matchIndex -= 1
-                }
-                if (matchIndex >= 0) {
-                    val openOffset = openOffsets[matchIndex]
-                    val openLine = openLines[matchIndex]
-                    stackSize = matchIndex
-                    if (currentLine > openLine) {
-                        regions.add(
-                            ManualFoldRegion(
-                                startOffset = openOffset,
-                                endOffset = index + 1,
-                                placeholderText = if (expectedKind == FOLD_KIND_OBJECT) "{...}" else "[...]",
-                                shouldCollapse = false,
-                                isGutterMarkEnabledForSingleLine = false,
-                            )
-                        )
-                        if (regions.size >= MAX_FOLD_REGIONS) {
-                            return regions
-                        }
-                    }
-                }
                 index += 1
+                // Ignore an unmatched closer in O(1); every opener examined below is popped exactly once.
+                val matches = if (expectedKind == FOLD_KIND_OBJECT) openObjects else stackSize - openObjects
+                if (matches == 0) continue
+                do {
+                    stackSize--
+                    if (openKinds[stackSize] == FOLD_KIND_OBJECT) openObjects--
+                } while (openKinds[stackSize] != expectedKind)
+                if (currentLine == openLines[stackSize]) continue
+
+                // Outer containers close last. Only build a heap when the document exceeds the budget.
+                if (regions.size == MAX_FOLD_REGIONS) {
+                    deepestFirst = PriorityQueue(
+                        compareByDescending<RankedFoldRegion> { it.depth }.thenByDescending { it.region.startOffset }
+                    )
+                    deepestFirst.addAll(regions)
+                    regions.clear()
+                }
+                if (deepestFirst != null) {
+                    if (stackSize >= deepestFirst.peek().depth) continue
+                    deepestFirst.remove()
+                }
+                val region = ManualFoldRegion(
+                    startOffset = openOffsets[stackSize],
+                    endOffset = index,
+                    placeholderText = if (expectedKind == FOLD_KIND_OBJECT) "{...}" else "[...]",
+                    shouldCollapse = false,
+                    isGutterMarkEnabledForSingleLine = false,
+                )
+                (deepestFirst ?: regions).add(RankedFoldRegion(stackSize, region))
             }
             else -> {
                 index += 1
@@ -437,7 +449,7 @@ internal fun collectJsonFoldRegions(text: CharSequence): List<ManualFoldRegion> 
         }
     }
 
-    return regions
+    return (deepestFirst?.sortedBy { it.region.endOffset } ?: regions).map { it.region }
 }
 
 private fun findFoldingBuilder(psiFile: PsiFile) =

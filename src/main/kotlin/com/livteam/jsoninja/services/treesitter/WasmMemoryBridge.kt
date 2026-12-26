@@ -1,10 +1,15 @@
 package com.livteam.jsoninja.services.treesitter
 
+import com.dylibso.chicory.runtime.Memory
 import java.nio.charset.StandardCharsets
 
 class WasmMemoryBridge(
     private val runtimeHandle: TreeSitterWasmRuntime.RuntimeHandle,
 ) {
+    private companion object {
+        const val MAX_RESULT_BYTES = 16 * 1024 * 1024
+    }
+
     data class BufferSlice(
         val pointer: Int,
         val length: Int,
@@ -22,9 +27,10 @@ class WasmMemoryBridge(
             return BufferSlice(pointer = 0, length = 0)
         }
 
-        val pointer = runtimeHandle.alloc.apply(bytes.size.toLong()).firstOrNull()?.toInt() ?: 0
+        val pointer = runtimeHandle.call(runtimeHandle.alloc, bytes.size.toLong()).toInt()
         check(pointer > 0) { "Failed to allocate WASM memory for input text." }
         val buffer = BufferSlice(pointer = pointer, length = bytes.size)
+        validate(buffer)
         try {
             runtimeHandle.memory.write(pointer, bytes)
             return buffer
@@ -39,24 +45,31 @@ class WasmMemoryBridge(
     }
 
     fun readUtf8Bytes(bufferSlice: BufferSlice): ByteArray {
-        if (bufferSlice.length <= 0) {
-            return ByteArray(0)
-        }
+        validate(bufferSlice, MAX_RESULT_BYTES)
+        if (bufferSlice.length == 0) return ByteArray(0)
         return runtimeHandle.memory.readBytes(bufferSlice.pointer, bufferSlice.length)
     }
 
     fun readUtf8String(bufferSlice: BufferSlice): String {
-        if (bufferSlice.length <= 0) {
-            return ""
-        }
+        validate(bufferSlice, MAX_RESULT_BYTES)
+        if (bufferSlice.length == 0) return ""
         return runtimeHandle.memory.readString(bufferSlice.pointer, bufferSlice.length, StandardCharsets.UTF_8)
     }
 
     fun releaseBuffer(bufferSlice: BufferSlice) {
-        if (bufferSlice.pointer <= 0 || bufferSlice.length < 0) {
-            return
+        if (runtimeHandle.retired || bufferSlice.length == 0) return
+        validate(bufferSlice)
+        runtimeHandle.call(runtimeHandle.dealloc, bufferSlice.pointer.toLong(), bufferSlice.length.toLong())
+    }
+
+    private fun validate(slice: BufferSlice, maxLength: Int = Int.MAX_VALUE) {
+        val memoryBytes = runtimeHandle.memory.pages().toLong() * Memory.PAGE_SIZE
+        if (slice.length !in 0..maxLength || slice.pointer.toLong() + slice.length > memoryBytes ||
+            (slice.length > 0 && slice.pointer <= 0)
+        ) {
+            runtimeHandle.retire()
+            throw IllegalStateException("Invalid WASM buffer")
         }
-        runtimeHandle.dealloc.apply(bufferSlice.pointer.toLong(), bufferSlice.length.toLong())
     }
 
     fun unpackPointerLength(packedValue: Long): BufferSlice {
@@ -70,7 +83,7 @@ class WasmMemoryBridge(
     }
 
     fun readLastErrorMessage(): String {
-        val packedValue = runtimeHandle.getLastError.apply().firstOrNull() ?: 0L
+        val packedValue = runtimeHandle.call(runtimeHandle.getLastError)
         if (packedValue == 0L) {
             return ""
         }

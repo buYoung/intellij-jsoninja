@@ -85,6 +85,11 @@ fn visit(node: Node<'_>, scope: &str, source: &[u8], diagnostics: &mut Vec<Diagn
                         let key = text(key, source).trim_start_matches("r#").to_owned();
                         let source_name = metadata.rename.unwrap_or_else(|| attributes::rename(&key, attrs.rename_all.as_deref(), false));
                         let reference = if metadata.has_unsupported_shape { crate::type_parser::unknown_type(ty, source) } else { parse(ty, source, &parameters, diagnostics, Some(&name)) };
+                        // A serialized field is always Some(T) under Option::is_none; T itself can still be nullable.
+                        let reference = match reference {
+                            TypeReference::Nullable { wrapped_type, .. } if metadata.skips_none => *wrapped_type,
+                            other => other,
+                        };
                         declaration.fields.push(Field { name: key, source_name, optional: attrs.is_optional || metadata.is_optional, span: span(field), annotations: metadata.annotations, type_reference: reference });
                     }
                 }
@@ -127,4 +132,31 @@ fn resolve(reference: &mut TypeReference, known: &BTreeSet<String>, helpers: &BT
         TypeReference::Map { key_type, value_type, .. } => { resolve(key_type, known, helpers, owner, diagnostics); resolve(value_type, known, helpers, owner, diagnostics); }
         _ => {}
     }
+}
+
+#[cfg(all(test, feature = "language-grammars"))]
+#[test]
+fn rust_skip_none_only_unwraps_the_outer_serialized_option() {
+    use crate::analyzer::analyze_source;
+    use crate::ir::PrimitiveKind;
+    use crate::language::SupportedLanguage;
+
+    let source = r#"struct Root {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(skip_serializing_if = "std::option::Option::is_none")]
+        nested: Option<Option<i32>>,
+        #[serde(default)]
+        fallback: Option<String>,
+        #[serde(skip_serializing_if = "custom::is_none")]
+        custom: Option<String>,
+        plain: Option<String>,
+    }"#;
+    let result = analyze_source(SupportedLanguage::Rust, source).unwrap();
+    assert_eq!(result.diagnostics.len(), 1, "{result:?}");
+    assert_eq!(result.diagnostics[0].code, "rust.attribute.condition");
+    let fields = &result.declarations[0].fields;
+    assert_eq!(fields.iter().map(|f| f.optional).collect::<Vec<_>>(), [true, true, true, true, false]);
+    assert!(matches!(fields[0].type_reference, TypeReference::Primitive { primitive: PrimitiveKind::String, .. }));
+    assert!(fields[1..].iter().all(|field| matches!(field.type_reference, TypeReference::Nullable { .. })));
 }

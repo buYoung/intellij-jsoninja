@@ -4,10 +4,14 @@ package com.livteam.jsoninja.model.typeConversion
 sealed interface TypeReference {
     data class Primitive(
         val primitiveKind: TypePrimitiveKind,
+        // Decoded text, not a quoted source token. Null denotes an unrestricted primitive.
+        val literalValue: String? = null,
     ) : TypeReference
 
     data class Named(
         val name: String,
+        val typeArguments: List<TypeReference> = emptyList(),
+        val isTypeParameter: Boolean = false,
     ) : TypeReference
 
     data class ListReference(
@@ -50,6 +54,8 @@ data class TypeDeclaration(
     val enumValues: List<String> = emptyList(),
     val aliasedTypeReference: TypeReference? = null,
     val enumLiteralValues: List<TypeEnumValue> = emptyList(),
+    val typeParameters: List<String> = emptyList(),
+    val superTypes: List<TypeReference.Named> = emptyList(),
 )
 
 sealed interface TypeEnumValue {

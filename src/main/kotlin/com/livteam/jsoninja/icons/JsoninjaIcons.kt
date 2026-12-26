@@ -103,9 +103,9 @@ object JsoninjaIcons {
     fun getLoadJsonFromApiIcon(project: Project?): Icon =
         getIcon(project, AllIcons.Actions.Download, AllIcons.Actions.Download, LoadJsonFromApiIconV3)
 
-    fun getConvertTypeIcon(project: Project?): Icon = getIcon(project, GenerateIcon, GenerateIconV2, ConvertTypeIconV3)
-    fun getJsonToTypeIcon(project: Project?): Icon = getIcon(project, GenerateIcon, GenerateIconV2, JsonToTypeIconV3)
-    fun getTypeToJsonIcon(project: Project?): Icon = getIcon(project, GenerateIcon, GenerateIconV2, TypeToJsonIconV3)
+    fun getConvertTypeIcon(project: Project?): Icon = ConvertTypeIconV3
+    fun getJsonToTypeIcon(project: Project?): Icon = JsonToTypeIconV3
+    fun getTypeToJsonIcon(project: Project?): Icon = TypeToJsonIconV3
 
     fun getLanguageIcon(project: Project?, language: SupportedLanguage): Icon {
         val directory = if (getIconPack(project) == JsonIconPack.VERSION_3) "v3/" else ""

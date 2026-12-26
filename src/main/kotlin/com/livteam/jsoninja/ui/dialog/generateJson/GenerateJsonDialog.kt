@@ -17,6 +17,7 @@ class GenerateJsonDialog(
     private val presenter = GenerateJsonDialogPresenter(project, ::scheduleLayoutUpdate, ::scheduleAdvancedOptionsLayoutUpdate)
     private val tabSizes = mutableMapOf<JsonGenerationMode, Dimension>()
     private var currentGenerationMode = presenter.getGenerationMode()
+    private lateinit var acceptedConfig: JsonGenerationConfig
     private var isLayoutUpdateScheduled = false
     private var shouldRestoreTabSize = false
     private var shouldPackHeight = false
@@ -41,9 +42,12 @@ class GenerateJsonDialog(
 
     override fun getPreferredFocusedComponent(): JComponent = presenter.getPreferredFocusedComponent()
 
-    fun getConfig(): JsonGenerationConfig {
-        return presenter.getConfig()
+    override fun doOKAction() {
+        acceptedConfig = presenter.getConfig()
+        super.doOKAction()
     }
+
+    fun getConfig(): JsonGenerationConfig = acceptedConfig
 
     override fun dispose() {
         presenter.dispose()

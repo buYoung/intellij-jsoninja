@@ -68,7 +68,7 @@ fn visit(node: Node<'_>, scope: &str, source: &[u8], diagnostics: &mut Vec<Diagn
                     let is_contextual = children(*group).iter().any(|n| matches!(n.kind(), "using" | "implicit"));
                     for parameter in named_children(*group).into_iter().filter(|n| n.kind() == "class_parameter") {
                         let has_storage = children(parameter).iter().any(|n| matches!(n.kind(), "val" | "var"));
-                        if is_contextual || !(has_storage || is_case && index == 0) || is_private(parameter, source) { continue; }
+                        if is_contextual || !(has_storage || is_case && index == 0) || is_private(parameter) { continue; }
                         add_field(parameter, parameter.child_by_field_name("name"), source, &parameters, &name, diagnostics, &mut declaration.fields);
                         if parameter.child_by_field_name("default_value").is_some() { warning("scala.default.ignored", "Constructor defaults are not optional JSON keys and are not evaluated.", parameter, &name, diagnostics); }
                     }
@@ -81,11 +81,15 @@ fn visit(node: Node<'_>, scope: &str, source: &[u8], diagnostics: &mut Vec<Diagn
                 }
                 if let Some(body) = node.child_by_field_name("body") {
                     for member in named_children(body) {
-                        if matches!(member.kind(), "val_definition" | "var_definition" | "val_declaration" | "var_declaration") && !is_private(member, source) {
-                            let key = member.child_by_field_name("pattern").or_else(|| member.child_by_field_name("name"));
-                            if let Some(keys) = key.filter(|n| n.kind() == "identifiers") {
-                                for key in named_children(keys) { add_field(member, Some(key), source, &parameters, &name, diagnostics, &mut declaration.fields); }
-                            } else { add_field(member, key, source, &parameters, &name, diagnostics, &mut declaration.fields); }
+                        if !matches!(member.kind(), "val_definition" | "var_definition" | "val_declaration" | "var_declaration") || is_private(member) { continue; }
+                        let mut cursor = member.walk();
+                        let keys = match member.child_by_field_name("pattern") {
+                            Some(pattern) if pattern.kind() == "identifiers" => named_children(pattern),
+                            Some(pattern) => vec![pattern],
+                            None => member.children_by_field_name("name", &mut cursor).collect(),
+                        };
+                        for key in keys {
+                            add_field(member, Some(key), source, &parameters, &name, diagnostics, &mut declaration.fields);
                         }
                     }
                     visit(body, &name, source, diagnostics, out);
@@ -103,7 +107,13 @@ fn add_field(node: Node<'_>, key: Option<Node<'_>>, source: &[u8], parameters: &
     let field = Field { name: name.clone(), source_name: name.clone(), optional: has_marker(node, source, "/* JSONinja optional v1 */"), span: span(node), annotations: vec![], type_reference: reference };
     if let Some(index) = fields.iter().position(|f| f.name == name) { fields[index] = field; } else { fields.push(field); }
 }
-fn is_private(node: Node<'_>, source: &[u8]) -> bool { named_children(node).iter().filter(|n| matches!(n.kind(), "modifiers" | "access_modifier")).any(|n| text(*n, source).split(|c: char| !c.is_alphanumeric()).any(|p| matches!(p, "private" | "protected"))) }
+fn is_private(node: Node<'_>) -> bool {
+    named_children(node).into_iter().any(|child| match child.kind() {
+        "access_modifier" => true,
+        "modifiers" => named_children(child).iter().any(|n| n.kind() == "access_modifier"),
+        _ => false,
+    })
+}
 fn has_marker(node: Node<'_>, source: &[u8], marker: &str) -> bool { node.prev_named_sibling().is_some_and(|p| matches!(p.kind(), "comment" | "block_comment") && text(p, source).trim() == marker) }
 fn unquote(value: &str) -> String { value.trim_matches('`').into() }
 fn qualified(scope: &str, name: &str) -> String { if scope.is_empty() { name.into() } else { format!("{scope}.{name}") } }
@@ -128,4 +138,17 @@ fn resolve(reference: &mut TypeReference, known: &BTreeSet<String>, owner: &str,
         TypeReference::Union { members, .. } => for member in members { resolve(member, known, owner, diagnostics); },
         _ => {}
     }
+}
+
+#[cfg(all(test, feature = "language-grammars"))]
+#[test]
+fn scala_multiple_declaration_names_respect_access_modifiers() {
+    use crate::analyzer::analyze_source;
+    use crate::language::SupportedLanguage;
+
+    let source = "trait Root { val a, b: Int; var c, d: String; protected val hidden: Long; private val secret: Int = 1 }";
+    let result = analyze_source(SupportedLanguage::Scala, source).unwrap();
+    assert!(result.diagnostics.is_empty(), "{result:?}");
+    let fields = &result.declarations[0].fields;
+    assert_eq!(fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
 }

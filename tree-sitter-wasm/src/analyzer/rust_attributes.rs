@@ -10,6 +10,7 @@ pub(super) struct Attributes {
     pub rename_all: Option<String>,
     pub is_skipped: bool,
     pub is_optional: bool,
+    pub skips_none: bool,
     pub has_unsupported_shape: bool,
 }
 
@@ -45,7 +46,12 @@ pub(super) fn before(node: Node<'_>, source: &[u8], diagnostics: &mut Vec<Diagno
                 "default" => result.is_optional = true,
                 "skip_serializing_if" if value.is_some() => {
                     result.is_optional = true;
-                    if value.as_deref() != Some("Option::is_none") { warn(diagnostics, sibling, owner, "rust.attribute.condition", "Custom skip condition is not executed; field is treated as optional."); }
+                    if matches!(value.as_deref().map(|v| v.trim_start_matches("::")),
+                        Some("Option::is_none" | "std::option::Option::is_none" | "core::option::Option::is_none")) {
+                        result.skips_none = true;
+                    } else {
+                        warn(diagnostics, sibling, owner, "rust.attribute.condition", "Custom skip condition is not executed; field is treated as optional.");
+                    }
                 }
                 "skip_deserializing" | "alias" | "deny_unknown_fields" => {},
                 _ => {

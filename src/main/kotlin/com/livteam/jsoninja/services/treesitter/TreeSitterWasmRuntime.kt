@@ -4,14 +4,17 @@ import com.dylibso.chicory.compiler.Cache
 import com.dylibso.chicory.compiler.InterpreterFallback
 import com.dylibso.chicory.compiler.MachineFactoryCompiler
 import com.dylibso.chicory.runtime.ExportFunction
+import com.dylibso.chicory.runtime.HostFunction
 import com.dylibso.chicory.runtime.Instance
 import com.dylibso.chicory.runtime.Machine
 import com.dylibso.chicory.runtime.Memory
 import com.dylibso.chicory.runtime.Store
 import com.dylibso.chicory.wasi.WasiOptions
 import com.dylibso.chicory.wasi.WasiPreview1
+import com.dylibso.chicory.wasm.ChicoryException
 import com.dylibso.chicory.wasm.Parser
 import com.dylibso.chicory.wasm.WasmModule
+import com.dylibso.chicory.wasm.types.MemoryLimits
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.PathManager
@@ -29,6 +32,7 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
@@ -41,6 +45,9 @@ object TreeSitterWasmRuntime {
     private const val CACHE_FORMAT_VERSION = "chicory-1.7.5-v1"
     private val LOG = logger<TreeSitterWasmRuntime>()
 
+    private const val MAX_PAGES = 128 * 1024 * 1024 / Memory.PAGE_SIZE
+    private const val RETAINED_PAGES = 48 * 1024 * 1024 / Memory.PAGE_SIZE
+
     data class RuntimeHandle(
         val instance: Instance,
         val memory: Memory,
@@ -50,37 +57,133 @@ object TreeSitterWasmRuntime {
         val getLastError: ExportFunction,
     ) {
         private val transactionLock = ReentrantLock()
+        private val wasi = AtomicReference<WasiPreview1?>()
+        private var cancellation: (() -> Unit)? = null
+        @Volatile
+        internal var retired = false
+            private set
+
+        internal fun attach(wasi: WasiPreview1) {
+            this.wasi.set(wasi)
+        }
+
+        internal fun retire() {
+            retired = true
+            if (!transactionLock.isLocked) closeQuietly(wasi.getAndSet(null))
+        }
+
+        internal fun checkpoint() {
+            if (retired) throw CancellationException("WASM runtime disposed")
+            cancellation?.invoke()
+        }
+
+        internal fun call(function: ExportFunction, vararg args: Long): Long {
+            try {
+                return function.apply(*args)?.firstOrNull() ?: 0L
+            } catch (failure: Throwable) {
+                // A trap or a host exception can unwind past guest destructors and stack restoration.
+                retire()
+                throw failure
+            }
+        }
 
         fun <T> withTransaction(checkCancellation: () -> Unit, action: () -> T): T {
-            checkCancellation()
-            while (!transactionLock.tryLock(50, TimeUnit.MILLISECONDS)) {
-                checkCancellation()
-            }
+            transactionLock.acquire(checkCancellation)
             try {
-                checkCancellation()
-                // Once started, synchronous WASM work must finish buffer cleanup before releasing ownership.
+                cancellation = checkCancellation
+                checkpoint()
                 return action()
+            } catch (trap: ChicoryException) {
+                retire()
+                throw trap
             } finally {
+                cancellation = null
+                if (memory.pages() > RETAINED_PAGES) retired = true
                 transactionLock.unlock()
+                if (retired) closeQuietly(wasi.getAndSet(null))
             }
         }
     }
 
-    private val runtimeHandleReference = AtomicReference<RuntimeHandle?>()
-    private val activeWasiReference = AtomicReference<WasiPreview1?>()
-    private val bytecodeCache = WasmBytecodeCache()
+    private data class CompiledModule(
+        val wasm: WasmModule,
+        val machineFactory: Function<Instance, Machine>?,
+    )
+
+    // Prefer the last used slot so sequential previews never allocate a second linear memory.
+    private class RuntimePool {
+        val primary = AtomicReference<RuntimeHandle?>()
+        private val slots = listOf(primary, AtomicReference<RuntimeHandle?>())
+        private val available = LinkedBlockingDeque<AtomicReference<RuntimeHandle?>>(slots.size).apply { addAll(slots) }
+        private val initLock = ReentrantLock()
+        private var module: CompiledModule? = null
+        @Volatile
+        private var closed = false
+
+        fun get(slot: AtomicReference<RuntimeHandle?>, checkCancellation: () -> Unit): RuntimeHandle {
+            slot.get()?.takeUnless { it.retired }?.let { return it }
+            initLock.acquire(checkCancellation)
+            try {
+                slot.get()?.takeUnless { it.retired }?.let { return it }
+                if (closed) throw CancellationException("WASM runtime disposed")
+                val compiled = module ?: compileModule().also { module = it }
+                checkCancellation()
+                val handle = createRuntime(compiled)
+                slot.set(handle)
+                if (closed) {
+                    slot.getAndSet(null)?.retire()
+                    throw CancellationException("WASM runtime disposed")
+                }
+                return handle
+            } finally {
+                initLock.unlock()
+            }
+        }
+
+        fun <T> use(checkCancellation: () -> Unit, action: (RuntimeHandle) -> T): T {
+            while (true) {
+                checkCancellation()
+                if (closed) throw CancellationException("WASM runtime disposed")
+                val slot = available.pollFirst(25, TimeUnit.MILLISECONDS) ?: continue
+                try {
+                    val handle = get(slot, checkCancellation)
+                    return handle.withTransaction(checkCancellation) { action(handle) }
+                } finally {
+                    val used = slot.get()
+                    if (used?.retired == true) slot.compareAndSet(used, null)
+                    available.addFirst(slot)
+                }
+            }
+        }
+
+        fun close() {
+            closed = true
+            slots.forEach { it.getAndSet(null)?.retire() }
+        }
+    }
+
+    private fun ReentrantLock.acquire(checkCancellation: () -> Unit) {
+        do {
+            checkCancellation()
+        } while (!tryLock(25, TimeUnit.MILLISECONDS))
+    }
+
+    private val pool = AtomicReference(RuntimePool())
+    private val bytecodeCache = WasmBytecodeCache(::resolveCacheDirectory)
 
     fun getOrCreate(): RuntimeHandle {
         ensureUnloadCleanupRegistered()
-        runtimeHandleReference.get()?.let { return it }
-        return synchronized(this) {
-            runtimeHandleReference.get() ?: createRuntime().also(runtimeHandleReference::set)
-        }
+        val current = pool.get()
+        return current.get(current.primary) {}
+    }
+
+    internal fun <T> withRuntime(checkCancellation: () -> Unit, action: (RuntimeHandle) -> T): T {
+        ensureUnloadCleanupRegistered()
+        return pool.get().use(checkCancellation, action)
     }
 
     fun clear() {
-        runtimeHandleReference.set(null)
-        closeQuietly(activeWasiReference.getAndSet(null))
+        pool.getAndSet(RuntimePool()).close()
     }
 
     internal fun clearAll() {
@@ -95,43 +198,56 @@ object TreeSitterWasmRuntime {
         }
     }
 
-    private fun createRuntime(): RuntimeHandle {
+    private fun compileModule(): CompiledModule {
         val moduleStream = checkNotNull(javaClass.classLoader.getResourceAsStream(WASM_RESOURCE_PATH)) {
             "Bundled tree-sitter WASM module not found at $WASM_RESOURCE_PATH"
         }
         val wasmModule = moduleStream.use(Parser::parse)
-        val machineFactory = compileMachineFactory(wasmModule)
-        val wasiOptions = WasiOptions.builder()
-            .withStdin(ByteArrayInputStream(ByteArray(0)))
-            .withStdout(OutputStream.nullOutputStream())
-            .withStderr(OutputStream.nullOutputStream())
-            .build()
-        val wasi = WasiPreview1.builder()
-            .withOptions(wasiOptions)
-            .build()
-        val store = Store().addFunction(*wasi.toHostFunctions())
-        val instance = if (machineFactory != null) {
-            store.instantiate("tree-sitter-wasm") { importValues ->
-                Instance.builder(wasmModule)
-                    .withImportValues(importValues)
-                    .withMachineFactory(machineFactory)
-                    .build()
+        return CompiledModule(wasmModule, compileMachineFactory(wasmModule))
+    }
+
+    private fun createRuntime(compiled: CompiledModule): RuntimeHandle {
+        val wasi = WasiPreview1.builder().withOptions(
+            WasiOptions.builder()
+                .withStdin(ByteArrayInputStream(ByteArray(0)))
+                .withStdout(OutputStream.nullOutputStream())
+                .withStderr(OutputStream.nullOutputStream())
+                .build()
+        ).build()
+        try {
+            var checkpoint: () -> Unit = {}
+            val functions = wasi.toHostFunctions().map { function ->
+                if (function.name() != "sched_yield") function
+                else HostFunction(function.module(), function.name(), function.functionType()) { _, _ ->
+                    // The guest has one thread. Yield to the cancellation check, not the OS scheduler.
+                    checkpoint()
+                    longArrayOf(0L)
+                }
             }
-        } else {
-            store.instantiate("tree-sitter-wasm", wasmModule)
+            val limits = compiled.wasm.memorySection().orElseThrow().getMemory(0).limits()
+            val store = Store().addFunction(*functions.toTypedArray())
+            val instance = store.instantiate("tree-sitter-wasm") { imports ->
+                val builder = Instance.builder(compiled.wasm)
+                    .withImportValues(imports)
+                    .withMemoryLimits(MemoryLimits(limits.initialPages(), minOf(limits.maximumPages(), MAX_PAGES)))
+                compiled.machineFactory?.let { builder.withMachineFactory(it) }
+                builder.build()
+            }
+            val handle = RuntimeHandle(
+                instance = instance,
+                memory = checkNotNull(instance.memory()),
+                alloc = instance.export("alloc"),
+                dealloc = instance.export("dealloc"),
+                analyzeSource = instance.export("analyze_source"),
+                getLastError = instance.export("get_last_error"),
+            )
+            handle.attach(wasi)
+            checkpoint = handle::checkpoint
+            return handle
+        } catch (failure: Throwable) {
+            closeQuietly(wasi)
+            throw failure
         }
-        closeQuietly(activeWasiReference.getAndSet(wasi))
-        val memory = checkNotNull(instance.memory()) {
-            "tree-sitter WASM module does not expose linear memory"
-        }
-        return RuntimeHandle(
-            instance = instance,
-            memory = memory,
-            alloc = instance.export("alloc"),
-            dealloc = instance.export("dealloc"),
-            analyzeSource = instance.export("analyze_source"),
-            getLastError = instance.export("get_last_error"),
-        )
     }
 
     private fun compileMachineFactory(wasmModule: WasmModule): Function<Instance, Machine>? {
@@ -197,7 +313,23 @@ object TreeSitterWasmRuntime {
         }
     }
 
-    private class WasmBytecodeCache : Cache {
+    private fun resolveCacheDirectory(): Path? {
+        val application = ApplicationManager.getApplication() ?: return null
+        if (application.isUnitTestMode || application.isDisposed) {
+            return null
+        }
+        val systemPath = try {
+            PathManager.getSystemPath()
+        } catch (_: Throwable) {
+            return null
+        }
+        if (systemPath.isNullOrBlank()) {
+            return null
+        }
+        return Path.of(systemPath, PLUGIN_CACHE_DIR_NAME, WASM_CACHE_DIR_NAME)
+    }
+
+    internal class WasmBytecodeCache(private val cacheDirectory: () -> Path?) : Cache {
         private val inMemoryCache = ConcurrentHashMap<String, ByteArray>()
 
         override fun get(key: String): ByteArray? {
@@ -227,12 +359,11 @@ object TreeSitterWasmRuntime {
             if (data.isEmpty()) return
             inMemoryCache.putIfAbsent(key, data)
             val diskFile = resolveDiskCacheFile(key) ?: return
-            if (Files.isRegularFile(diskFile)) {
-                return
-            }
             val cacheDir = diskFile.parent ?: return
             var tempFile: Path? = null
             try {
+                // An empty file is a cache miss; retain it only until the replacement is fully written.
+                if (Files.isRegularFile(diskFile) && Files.size(diskFile) > 0L) return
                 Files.createDirectories(cacheDir)
                 tempFile = Files.createTempFile(cacheDir, ".tmp-wasm-", ".jar")
                 Files.write(tempFile, data)
@@ -270,20 +401,8 @@ object TreeSitterWasmRuntime {
         }
 
         private fun resolveDiskCacheFile(key: String): Path? {
-            val application = ApplicationManager.getApplication() ?: return null
-            if (application.isUnitTestMode || application.isDisposed) {
-                return null
-            }
-            val systemPath = try {
-                PathManager.getSystemPath()
-            } catch (_: Throwable) {
-                return null
-            }
-            if (systemPath.isNullOrBlank()) {
-                return null
-            }
             val fileName = "$CACHE_FORMAT_VERSION-jdk${Runtime.version().feature()}-${sha256Hex(key)}.jar"
-            return Path.of(systemPath, PLUGIN_CACHE_DIR_NAME, WASM_CACHE_DIR_NAME, fileName)
+            return cacheDirectory()?.resolve(fileName)
         }
 
         private fun moveAtomicallyOrReplace(source: Path, target: Path) {

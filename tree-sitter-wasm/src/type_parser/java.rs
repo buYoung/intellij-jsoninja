@@ -11,6 +11,19 @@ use super::{
     unknown_type_with_message,
 };
 
+impl TypeReference {
+    pub(crate) fn with_java_dimensions(mut self, node: Node<'_>) -> Self {
+        if let Some(dimensions) = node.child_by_field_name("dimensions") {
+            // A single flat dimensions node can contain arbitrarily many pairs; JVM arrays allow 255.
+            let mut cursor = dimensions.walk();
+            for _ in dimensions.children(&mut cursor).filter(|child| child.kind() == "[").take(255) {
+                self = list_type(self, span(node));
+            }
+        }
+        self
+    }
+}
+
 pub(crate) fn parse(
     node: Node<'_>,
     source_bytes: &[u8],
@@ -35,16 +48,13 @@ pub(crate) fn parse(
         "array_type" => {
             let element_type_node = node.child_by_field_name("element");
             element_type_node.map(|child_node| {
-                list_type(
-                    parse(
-                        child_node,
-                        source_bytes,
-                        type_parameter_names,
-                        diagnostics,
-                        declaration_name,
-                    ),
-                    span(node),
-                )
+                parse(
+                    child_node,
+                    source_bytes,
+                    type_parameter_names,
+                    diagnostics,
+                    declaration_name,
+                ).with_java_dimensions(node)
             }).unwrap_or_else(|| unknown_type(node, source_bytes))
         }
         "generic_type" => parse_generic_type(

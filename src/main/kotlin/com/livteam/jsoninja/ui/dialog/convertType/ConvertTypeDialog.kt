@@ -1,6 +1,5 @@
 package com.livteam.jsoninja.ui.dialog.convertType
 
-import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.OptionAction
@@ -9,7 +8,7 @@ import com.intellij.ui.components.JBOptionButton
 import com.intellij.ui.components.JBPanel
 import com.intellij.util.ui.JBUI
 import com.livteam.jsoninja.LocalizationBundle
-import com.livteam.jsoninja.ui.component.main.JsoninjaPanelPresenter
+import com.livteam.jsoninja.ui.component.main.JsoninjaPanelView
 import com.livteam.jsoninja.utils.ConvertResultUtils
 import java.awt.BorderLayout
 import java.awt.Dimension
@@ -21,10 +20,9 @@ import javax.swing.JComponent
 
 class ConvertTypeDialog(
     private val project: Project,
-    seedText: String,
-    forcedTabIndex: Int?,
-    private val panelPresenter: JsoninjaPanelPresenter?,
-    private val targetEditor: Editor?,
+    seedResolution: ConvertTypeSeedResolution,
+    private val panel: JsoninjaPanelView?,
+    private val target: ConvertResultUtils.EditorTarget?,
     private val sourceFileExtension: String? = null,
 ) : DialogWrapper(project) {
     private enum class ConvertDestination {
@@ -35,35 +33,25 @@ class ConvertTypeDialog(
 
     private val presenter = ConvertTypeDialogPresenter(
         project = project,
-        seedText = seedText,
-        forcedTabIndex = forcedTabIndex,
-        sourceFileExtension = sourceFileExtension,
+        seedResolution = seedResolution,
     )
     private var primaryDestination: ConvertDestination = ConvertDestination.COPY_TO_CLIPBOARD
     private var secondaryDestinations: List<ConvertDestination> = emptyList()
 
     init {
         title = LocalizationBundle.message("dialog.type.conversion.title")
+        // DialogWrapper calls createDefaultActions before this class's project and presenter exist.
+        updateDestinations()
+        myOKAction = ConvertSplitOkAction()
         init()
         presenter.setOnPreviewStateChanged {
             refreshDestinationActions()
         }
     }
 
-    override fun createDefaultActions() {
-        super.createDefaultActions()
-        updateDestinations()
-        myOKAction = ConvertSplitOkAction()
-    }
-
     override fun createCenterPanel(): JComponent {
         return JBPanel<JBPanel<*>>(BorderLayout()).apply {
             add(presenter.component, BorderLayout.CENTER)
-            val contentMinimum = minimumSize
-            minimumSize = Dimension(
-                maxOf(JBUI.scale(900), contentMinimum.width),
-                maxOf(JBUI.scale(460), contentMinimum.height),
-            )
             preferredSize = Dimension(
                 maxOf(JBUI.scale(1120), minimumSize.width),
                 maxOf(JBUI.scale(680), minimumSize.height),
@@ -115,8 +103,8 @@ class ConvertTypeDialog(
     }
 
     private fun resolveDestinationOrder(): List<ConvertDestination> {
-        val canInsertToEditor = targetEditor != null && targetEditor.document.isWritable
-        val canOpenInNewTab = panelPresenter != null || ConvertResultUtils.hasToolWindow(project)
+        val canInsertToEditor = canInsertToEditor()
+        val canOpenInNewTab = panel?.let { !it.isDisposed } ?: ConvertResultUtils.hasToolWindow(project)
         val available = buildList {
             if (canInsertToEditor) {
                 add(ConvertDestination.INSERT_TO_EDITOR)
@@ -130,8 +118,9 @@ class ConvertTypeDialog(
         val outputExtension = presenter.getCurrentOutputFileExtension()
         val isCompatibleEditor = canInsertToEditor && isCompatibleFileExtension(sourceFileExtension, outputExtension)
         val preferredPrimary = when {
+            panel != null && canOpenInNewTab -> ConvertDestination.OPEN_IN_NEW_TAB
             isCompatibleEditor -> ConvertDestination.INSERT_TO_EDITOR
-            panelPresenter != null -> ConvertDestination.OPEN_IN_NEW_TAB
+            canOpenInNewTab && outputExtension == "json5" -> ConvertDestination.OPEN_IN_NEW_TAB
             else -> ConvertDestination.COPY_TO_CLIPBOARD
         }
 
@@ -161,10 +150,10 @@ class ConvertTypeDialog(
         val isConsumed = presenter.consumeCurrentPreview { previewText, fileExtension ->
             when (destination) {
                 ConvertDestination.INSERT_TO_EDITOR ->
-                    targetEditor?.let { ConvertResultUtils.insertToEditor(previewText, project, it) }
+                    target != null && canInsertToEditor() && ConvertResultUtils.insertToEditor(previewText, project, target)
                 ConvertDestination.OPEN_IN_NEW_TAB -> {
-                    if (panelPresenter != null) {
-                        ConvertResultUtils.insertToNewTab(previewText, panelPresenter, fileExtension)
+                    if (panel != null) {
+                        !panel.isDisposed && ConvertResultUtils.insertToNewTab(previewText, panel.presenter, fileExtension)
                     } else {
                         ConvertResultUtils.insertToNewTabInToolWindow(previewText, project, fileExtension)
                     }
@@ -175,8 +164,19 @@ class ConvertTypeDialog(
         }
         if (isConsumed) {
             close(OK_EXIT_CODE)
+        } else {
+            refreshDestinationActions()
+            val message = if (destination == ConvertDestination.COPY_TO_CLIPBOARD) {
+                LocalizationBundle.message("notification.convert.copy.failed")
+            } else {
+                LocalizationBundle.message("notification.convert.insert.failed")
+            }
+            setErrorInfoAll(listOf(ValidationInfo(message).withOKEnabled()))
         }
     }
+
+    private fun canInsertToEditor(): Boolean = target != null && target.canInsert() &&
+        (panel == null || (!panel.isDisposed && panel.presenter.getCurrentEditor()?.editor?.editor === target.editor))
 
     private fun getDestinationLabel(destination: ConvertDestination): String {
         val key = when (destination) {
@@ -186,21 +186,21 @@ class ConvertTypeDialog(
         }
         return LocalizationBundle.message(key)
     }
+}
 
-    private fun isCompatibleFileExtension(targetExt: String?, outputExt: String): Boolean {
-        val normalizedTarget = targetExt?.lowercase(Locale.ROOT) ?: return false
-        val normalizedOutput = outputExt.lowercase(Locale.ROOT)
-        if (normalizedTarget == normalizedOutput) return true
-        return when (normalizedOutput) {
-            "json", "json5" -> normalizedTarget == "json" || normalizedTarget == "json5"
-            "kt" -> normalizedTarget == "kts"
-            "ts" -> normalizedTarget in setOf("tsx", "mts", "cts")
-            "js" -> normalizedTarget in setOf("jsx", "mjs", "cjs")
-            "c" -> normalizedTarget == "h"
-            "cpp" -> normalizedTarget in setOf("cc", "cxx", "hpp", "hh", "hxx")
-            "py" -> normalizedTarget == "pyi"
-            "scala" -> normalizedTarget == "sc"
-            else -> false
-        }
+internal fun isCompatibleFileExtension(targetExt: String?, outputExt: String): Boolean {
+    val normalizedTarget = targetExt?.lowercase(Locale.ROOT) ?: return false
+    val normalizedOutput = outputExt.lowercase(Locale.ROOT)
+    if (normalizedTarget == normalizedOutput) return true
+    return when (normalizedOutput) {
+        "json" -> normalizedTarget == "json5"
+        "kt" -> normalizedTarget == "kts"
+        "ts" -> normalizedTarget in setOf("tsx", "mts", "cts")
+        "js" -> normalizedTarget in setOf("jsx", "mjs", "cjs")
+        "c" -> normalizedTarget == "h"
+        "cpp" -> normalizedTarget in setOf("cc", "cxx", "hpp", "hh", "hxx")
+        "py" -> normalizedTarget == "pyi"
+        "scala" -> normalizedTarget == "sc"
+        else -> false
     }
 }

@@ -50,6 +50,7 @@ class JsonEditorView(
     private val contentContainer = JPanel(CardLayout())
     private val jsonEditorTextView = JsonEditorTextView(project, fileExtension, documentCreator, isEmbeddedInDialog)
     private val jsonEditorTreeView = JsonEditorTreeView(project)
+    internal val treeSearch: JsonTreeSearch get() = jsonEditorTreeView.search
     private val treePresenter = JsonEditorTreePresenter(project, jsonEditorTreeView)
     private var currentDisplayMode = EditorDisplayMode.TEXT
     private var onDisplayModeChangedListener: ((Boolean) -> Unit)? = null
@@ -123,6 +124,7 @@ class JsonEditorView(
     fun switchToTextMode(line: Int? = null, column: Int? = null) {
         if (isDisposed || project.isDisposed) return
         treePresenter.cancelRefresh()
+        jsonEditorTreeView.setEmptyState()
         currentDisplayMode = EditorDisplayMode.TEXT
         (contentContainer.layout as CardLayout).show(contentContainer, TEXT_CARD)
         onDisplayModeChangedListener?.invoke(false)

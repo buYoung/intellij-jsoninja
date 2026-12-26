@@ -1,5 +1,7 @@
 package com.livteam.jsoninja.ui.onboarding
 
+import com.livteam.jsoninja.model.JsonQueryType
+
 data class OnboardingTutorialStepSupplement(
     val detailKey: String? = null,
     val beforeKey: String? = null,
@@ -11,7 +13,8 @@ data class OnboardingTutorialStepSupplement(
 object OnboardingTutorialStepSupplementProvider {
     private val supplements = mapOf(
         1 to OnboardingTutorialStepSupplement(
-            imagePath = createStepImagePath(1)
+            imagePath = createStepImagePath(1),
+            detailKey = "onboarding.tutorial.step1.detail"
         ),
         2 to OnboardingTutorialStepSupplement(
             imagePath = createStepImagePath(2),
@@ -34,17 +37,20 @@ object OnboardingTutorialStepSupplementProvider {
         ),
         6 to OnboardingTutorialStepSupplement(
             imagePath = createStepImagePath(6),
+            detailKey = "onboarding.tutorial.step8.sort.tooltip.body",
             imageCaptionKey = "onboarding.tutorial.step8.image.caption"
         ),
         7 to OnboardingTutorialStepSupplement(
             imagePath = createStepImagePath(7),
-            beforeKey = "onboarding.tutorial.step9.before",
-            afterKey = "onboarding.tutorial.step9.after"
+            detailKey = "onboarding.tutorial.step9.body"
         )
     )
 
-    fun get(stepNumber: Int): OnboardingTutorialStepSupplement {
-        return supplements[stepNumber] ?: OnboardingTutorialStepSupplement()
+    fun get(stepNumber: Int, queryType: JsonQueryType): OnboardingTutorialStepSupplement {
+        val supplement = supplements[stepNumber] ?: return OnboardingTutorialStepSupplement()
+        // The bundled recording demonstrates JMESPath syntax only.
+        return if (stepNumber == 7 && queryType != JsonQueryType.JMESPATH) supplement.copy(imagePath = null)
+        else supplement
     }
 
     private fun createStepImagePath(stepNumber: Int): String {

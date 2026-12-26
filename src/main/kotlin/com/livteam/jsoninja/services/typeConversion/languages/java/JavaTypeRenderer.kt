@@ -45,23 +45,33 @@ internal class JavaTypeRenderer : TypeLanguageRenderer {
             }
             is TypeReference.Nullable -> collectTypeImports(type.wrappedType, imports)
             is TypeReference.Union -> type.members.forEach { collectTypeImports(it, imports) }
-            is TypeReference.Primitive, is TypeReference.Named -> Unit
+            is TypeReference.Named -> if (type.name == "BigInteger") imports += "import java.math.BigInteger;"
+            is TypeReference.Primitive -> Unit
         }
     }
 
-    override fun renderDeclaration(
+    // Inference emits dependencies first and the root last, including aliases for root arrays.
+    override fun renderDeclarations(declarations: List<TypeDeclaration>, options: JsonToTypeConversionOptions): String =
+        declarations.joinToString("\n\n") { renderClass(it, options, isPublic = it === declarations.last()) }
+
+    override fun renderDeclaration(declaration: TypeDeclaration, options: JsonToTypeConversionOptions): String =
+        renderClass(declaration, options, isPublic = true)
+
+    private fun renderClass(
         declaration: TypeDeclaration,
         options: JsonToTypeConversionOptions,
+        isPublic: Boolean,
     ): String {
+        val header = if (isPublic) "public class ${declaration.name}" else "class ${declaration.name}"
         if (declaration.declarationKind == TypeDeclarationKind.TYPE_ALIAS) {
             val aliasedType = declaration.aliasedTypeReference ?: TypeReference.AnyValue
             return when (aliasedType) {
                 is TypeReference.ListReference ->
-                    "public class ${declaration.name} extends ArrayList<${renderJavaType(aliasedType.elementType, options)}> {}"
+                    "$header extends ArrayList<${renderJavaType(aliasedType.elementType, options)}> {}"
                 is TypeReference.MapReference ->
-                    "public class ${declaration.name} extends LinkedHashMap<${renderJavaType(aliasedType.keyType, options)}, ${renderJavaType(aliasedType.valueType, options)}> {}"
+                    "$header extends LinkedHashMap<${renderJavaType(aliasedType.keyType, options)}, ${renderJavaType(aliasedType.valueType, options)}> {}"
                 else ->
-                    "public class ${declaration.name} {\n    private ${renderJavaType(aliasedType, options)} value;\n}"
+                    "$header {\n    private ${renderJavaType(aliasedType, options)} value;\n}"
             }
         }
 
@@ -90,9 +100,9 @@ internal class JavaTypeRenderer : TypeLanguageRenderer {
 
         val bodyText = memberBlocks.joinToString("\n\n")
         return if (bodyText.isBlank()) {
-            "public class ${declaration.name} {\n}"
+            "$header {\n}"
         } else {
-            "public class ${declaration.name} {\n$bodyText\n}"
+            "$header {\n$bodyText\n}"
         }
     }
 

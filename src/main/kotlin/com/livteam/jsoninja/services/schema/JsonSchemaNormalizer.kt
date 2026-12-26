@@ -1,30 +1,31 @@
 package com.livteam.jsoninja.services.schema
 
+import com.fasterxml.jackson.core.JsonPointer
 import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.BooleanNode
 import com.fasterxml.jackson.databind.node.JsonNodeFactory
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
-import com.intellij.openapi.project.Project
 import com.intellij.openapi.progress.ProcessCanceledException
-import kotlinx.coroutines.CancellationException
-import com.networknt.schema.SpecificationVersion
+import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.project.Project
 import com.livteam.jsoninja.LocalizationBundle
-import java.io.IOException
-import java.math.BigDecimal
 import com.livteam.jsoninja.services.JsonHttpConnection
+import com.livteam.jsoninja.utils.utf8SizeBytes
+import com.networknt.schema.SpecificationVersion
+import kotlinx.coroutines.CancellationException
+import java.io.IOException
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.util.Collections
 import java.util.IdentityHashMap
 
 @Service(Service.Level.PROJECT)
 class JsonSchemaNormalizer(private val project: Project) {
-    private val strictObjectMapper: ObjectMapper by lazy {
-        project.service<JsonSchemaValidationService>().getStrictObjectMapper()
-    }
+    private val validationService by lazy { project.service<JsonSchemaValidationService>() }
 
     data class NormalizedJsonSchema(
         val resolvedSchemaNode: JsonNode,
@@ -33,77 +34,129 @@ class JsonSchemaNormalizer(private val project: Project) {
 
     internal data class NormalizedSchemaWithMetadata(
         val normalized: NormalizedJsonSchema,
-        val referencedFileTimestamps: Map<Path, Long>
+        val referencedFileTimestamps: Map<Path, Long>,
+        val hasRemoteReferences: Boolean = false
     )
 
     private class SchemaDocumentContext(
         val rootNode: JsonNode,
-        val anchorNodes: Map<String, JsonNode>,
         val baseDirectory: Path?,
         val baseUri: String?,
         val contextsByNode: MutableMap<JsonNode, SchemaDocumentContext>,
+        val isRemoteDocument: Boolean,
         val dialect: SpecificationVersion
-    )
+    ) {
+        val anchorNodes = mutableMapOf<String, JsonNode>()
+    }
 
     fun normalize(schemaNode: JsonNode): NormalizedJsonSchema = normalize(schemaNode, null)
 
     fun normalize(schemaNode: JsonNode, retrievalUri: String?): NormalizedJsonSchema =
         normalizeWithMetadata(schemaNode, retrievalUri).normalized
 
-    internal fun normalizeWithMetadata(schemaNode: JsonNode, retrievalUri: String?): NormalizedSchemaWithMetadata {
-        val projectBasePath = project.basePath?.let { Paths.get(it) }
-        val loadedDocumentContextByPath = mutableMapOf<Path, SchemaDocumentContext>()
-        val loadedRemoteDocumentContextByUri = mutableMapOf<String, SchemaDocumentContext>()
-        val rootDocumentContext = createDocumentContext(
-            schemaNode.deepCopy(), projectBasePath, retrievalUri,
-            loadedRemoteDocumentContextByUri
-        )
-        val resolvedSchemaNode = resolveReferences(
-            schemaNode = rootDocumentContext.rootNode,
-            currentDocumentContext = rootDocumentContext,
-            loadedDocumentContextByPath = loadedDocumentContextByPath,
-            loadedRemoteDocumentContextByUri = loadedRemoteDocumentContextByUri,
-            resolutionStack = mutableSetOf()
-        )
+    // A limit failure must escape SchemaStore fallback, unlike a missing or malformed candidate.
+    private class ExternalDocumentLimitExceeded : RuntimeException()
 
-        validateSchemaContradictions(resolvedSchemaNode, "#")
-        val normalized = NormalizedJsonSchema(resolvedSchemaNode, createConstraint(resolvedSchemaNode, "#"))
-        val referencedFileTimestamps = if (loadedDocumentContextByPath.isEmpty()) {
-            emptyMap()
-        } else {
-            loadedDocumentContextByPath.keys.associateWith { path ->
-                runCatching { Files.getLastModifiedTime(path).toMillis() }.getOrDefault(-1L)
+    private class Resolution(val checkCancellation: () -> Unit) {
+        val files = mutableMapOf<Path, SchemaDocumentContext>()
+        val resources = mutableMapOf<String, SchemaDocumentContext>()
+        val activeDepths = IdentityHashMap<JsonNode, Int>()
+        val resolvedNodes = IdentityHashMap<JsonNode, JsonNode>()
+        val dynamicTargets = IdentityHashMap<JsonNode, MutableSet<JsonNode>>()
+        // BooleanNode is a singleton: node identity alone cannot distinguish a schema from instance data.
+        val booleanSchemaSlots = IdentityHashMap<JsonNode, MutableSet<String>>()
+        var hasRemoteReferences = false
+        var requiresInlining = false
+        var recursiveReference: String? = null
+        var reboundAnchor: String? = null
+        private var externalDocuments = 0
+        private var remainingBytes = MAX_EXTERNAL_BYTES
+
+        fun beginDocument(): Int {
+            checkCancellation()
+            if (++externalDocuments > MAX_EXTERNAL_DOCUMENTS || remainingBytes == 0) throw ExternalDocumentLimitExceeded()
+            return minOf(remainingBytes, MAX_DOCUMENT_BYTES)
+        }
+
+        fun accountDocument(bytes: Long) {
+            if (bytes > remainingBytes || bytes > MAX_DOCUMENT_BYTES) throw ExternalDocumentLimitExceeded()
+            remainingBytes -= bytes.toInt()
+        }
+    }
+
+    internal fun normalizeWithMetadata(
+        schemaNode: JsonNode,
+        retrievalUri: String?,
+        checkCancellation: () -> Unit = { ProgressManager.checkCanceled() }
+    ): NormalizedSchemaWithMetadata {
+        checkCancellation()
+        val resolution = Resolution(checkCancellation)
+        val root = createDocumentContext(schemaNode.deepCopy(), project.basePath?.let { Paths.get(it) }, retrievalUri, resolution)
+        val generationSchema = resolveReferences(root.rootNode, root, resolution, instanceDepth = 0)
+        // Keep reference scope, annotations and dynamic dispatch intact for final validation.
+        // Only external resources and URI fragments requiring exact decoding need inlining:
+        // the validator must neither fetch a second copy nor interpret an encoded key differently.
+        val validationSchema = if (resolution.requiresInlining) {
+            (resolution.recursiveReference ?: resolution.reboundAnchor)?.let { unsupportedReference(it) }
+            generationSchema
+        } else root.rootNode
+        checkExpansionSize(generationSchema, checkCancellation)
+        val normalized = NormalizedJsonSchema(validationSchema, createConstraint(generationSchema, "#"))
+        val timestamps = resolution.files.keys.associateWith { path ->
+            checkCancellation()
+            try {
+                Files.getLastModifiedTime(path).toMillis()
+            } catch (_: IOException) {
+                -1L
             }
         }
-        return NormalizedSchemaWithMetadata(normalized, referencedFileTimestamps)
+        return NormalizedSchemaWithMetadata(normalized, timestamps, resolution.hasRemoteReferences)
     }
 
     private fun createDocumentContext(
         rootNode: JsonNode,
         baseDirectory: Path?,
         retrievalUri: String?,
-        contextsByUri: MutableMap<String, SchemaDocumentContext>
+        resolution: Resolution,
+        inheritedDialect: SpecificationVersion = SpecificationVersion.DRAFT_2020_12
     ): SchemaDocumentContext {
         val contextsByNode = IdentityHashMap<JsonNode, SchemaDocumentContext>()
+        // A remote document cannot acquire filesystem access by declaring a local $id.
+        val isRemoteDocument = retrievalUri != null && isHttpUrl(retrievalUri)
         fun register(node: JsonNode, parentContext: SchemaDocumentContext?): SchemaDocumentContext {
-            val dialect = JsonSchemaTraversal.dialect(node, parentContext?.dialect ?: SpecificationVersion.DRAFT_2020_12)
-            val declaredId = node.path("\$id").takeIf { it.isTextual }?.asText()
+            resolution.checkCancellation()
+            val dialect = JsonSchemaTraversal.dialect(node, parentContext?.dialect ?: inheritedDialect)
+            val idKeyword = if (dialect == SpecificationVersion.DRAFT_4) "id" else "\$id"
+            val ignoresSiblings = parentContext != null && dialect.order <= SpecificationVersion.DRAFT_7.order && node.has("\$ref")
+            val declaredId = if (ignoresSiblings) null else node.get(idKeyword)?.textValue()
             val parentBaseUri = parentContext?.baseUri ?: retrievalUri
             val effectiveUri = if (declaredId != null) {
                 resolveSchemaUri(declaredId, parentBaseUri, baseDirectory)
             } else parentBaseUri
             val context = if (parentContext == null || declaredId != null) {
-                SchemaDocumentContext(node, collectAnchorNodes(node, dialect), baseDirectory, effectiveUri, contextsByNode, dialect)
+                SchemaDocumentContext(node, baseDirectory, effectiveUri, contextsByNode, isRemoteDocument, dialect)
             } else parentContext
             contextsByNode[node] = context
-            if (effectiveUri != null && (parentContext == null || declaredId != null)) {
-                contextsByUri[effectiveUri] = context
+            if (dialect.order >= SpecificationVersion.DRAFT_2019_09.order) {
+                node.get("\$anchor")?.textValue()?.let { context.anchorNodes[it] = node }
             }
-            JsonSchemaTraversal.forEachChild(node, dialect) { child, _ -> register(child, context) }
+            if (dialect == SpecificationVersion.DRAFT_2020_12) {
+                node.get("\$dynamicAnchor")?.textValue()?.let { context.anchorNodes[it] = node }
+            }
+            if (effectiveUri != null && (parentContext == null || declaredId != null)) {
+                resolution.resources[effectiveUri] = context
+            }
+            JsonSchemaTraversal.forEachChild(node, dialect) { child, path ->
+                if (child.isBoolean) {
+                    val container = if (path.size == 1) node else node.path(path.first())
+                    resolution.booleanSchemaSlots.getOrPut(container) { mutableSetOf() }.add(path.last())
+                }
+                register(child, context)
+            }
             return context
         }
         return register(rootNode, null).also { context ->
-            if (retrievalUri != null) contextsByUri[retrievalUri] = context
+            if (retrievalUri != null) resolution.resources[retrievalUri] = context
         }
     }
 
@@ -125,146 +178,186 @@ class JsonSchemaNormalizer(private val project: Project) {
 
     private fun resolveReferences(
         schemaNode: JsonNode,
-        currentDocumentContext: SchemaDocumentContext,
-        loadedDocumentContextByPath: MutableMap<Path, SchemaDocumentContext>,
-        loadedRemoteDocumentContextByUri: MutableMap<String, SchemaDocumentContext>,
-        resolutionStack: MutableSet<String>
+        currentContext: SchemaDocumentContext,
+        resolution: Resolution,
+        instanceDepth: Int
     ): JsonNode {
-        if (schemaNode !is ObjectNode) return schemaNode.deepCopy()
-        val effectiveContext = currentDocumentContext.contextsByNode[schemaNode] ?: currentDocumentContext
-        val resolvedSiblings = JsonSchemaTraversal.mapChildren(schemaNode, effectiveContext.dialect) { child, _ ->
-            resolveReferences(child, effectiveContext, loadedDocumentContextByPath,
-                loadedRemoteDocumentContextByUri, resolutionStack)
-        } as ObjectNode
-        if (schemaNode.has("\$id") && effectiveContext.baseUri != null) {
-            resolvedSiblings.put("\$id", effectiveContext.baseUri)
-        }
-        val referenceValue = schemaNode.path("\$ref").takeIf { it.isTextual }?.asText()
-            ?: schemaNode.path("\$dynamicRef").takeIf { it.isTextual }?.asText()
-            ?: return resolvedSiblings
-        val resolvedReferenceNode = resolveSingleReference(
-            referenceValue, effectiveContext, loadedDocumentContextByPath,
-            loadedRemoteDocumentContextByUri, resolutionStack
-        )
-        resolvedSiblings.remove("\$ref")
-        resolvedSiblings.remove("\$dynamicRef")
-        return if (resolvedSiblings.isEmpty) resolvedReferenceNode.deepCopy() else {
-            JsonNodeFactory.instance.objectNode().apply {
-                putArray("allOf").add(resolvedReferenceNode).add(resolvedSiblings)
+        resolution.checkCancellation()
+        if (schemaNode !is ObjectNode) return schemaNode
+        resolution.resolvedNodes[schemaNode]?.let { return it }
+        if (resolution.activeDepths.size >= MAX_RESOLUTION_DEPTH) expansionLimitExceeded()
+        resolution.activeDepths[schemaNode] = instanceDepth
+        try {
+            val context = currentContext.contextsByNode[schemaNode] ?: currentContext
+            val dialect = context.dialect
+            val legacy = dialect.order <= SpecificationVersion.DRAFT_7.order
+            val references = mutableListOf<JsonNode>()
+            // A cached subtree can be reached under different dynamic scopes. Propagate its
+            // named targets on each path and reject inlining only if an outer resource rebinds one.
+            fun recordDynamicTarget(target: JsonNode) {
+                val name = target.path("\$dynamicAnchor").asText()
+                val binding = context.anchorNodes[name]
+                if (binding != null && binding !== target && binding.get("\$dynamicAnchor")?.textValue() == name) {
+                    resolution.reboundAnchor = "#$name"
+                }
+                resolution.dynamicTargets.getOrPut(schemaNode) {
+                    Collections.newSetFromMap(IdentityHashMap<JsonNode, Boolean>())
+                }.add(target)
             }
+            fun resolveChild(child: JsonNode, document: SchemaDocumentContext, depth: Int): JsonNode {
+                val resolved = resolveReferences(child, document, resolution, depth)
+                resolution.dynamicTargets[child]?.forEach(::recordDynamicTarget)
+                return resolved
+            }
+            fun applyReference(keyword: String) {
+                val reference = schemaNode.get(keyword) ?: return
+                if (!reference.isTextual) unsupportedReference(keyword)
+                val value = reference.asText()
+                val (target, document) = resolveSingleReference(value, context, resolution)
+                if (keyword == "\$dynamicRef" && document.dialect == SpecificationVersion.DRAFT_2020_12 &&
+                    target.get("\$dynamicAnchor")?.textValue() == decodeFragment(value.substringAfter('#', ""))) {
+                    recordDynamicTarget(target)
+                }
+                val activeDepth = resolution.activeDepths[target]
+                if (activeDepth != null) {
+                    // Only recursion that descends into a child instance can terminate safely.
+                    // Close this branch for candidate generation, never for validation.
+                    if (activeDepth >= instanceDepth) unsupportedReference(value)
+                    resolution.recursiveReference = value
+                    references.add(BooleanNode.FALSE)
+                } else {
+                    val resolved = resolveChild(target, document, instanceDepth)
+                    // A fragment does not carry the resource root's $schema into its new position.
+                    // Cache the annotated target too, so repeated references still share the node.
+                    val inlined = if (document.dialect != dialect) preserveDialect(document.dialect, resolved) else resolved
+                    if (inlined !== resolved) resolution.resolvedNodes[target] = inlined
+                    references.add(inlined)
+                }
+            }
+            applyReference("\$ref")
+            if (dialect == SpecificationVersion.DRAFT_2020_12) applyReference("\$dynamicRef")
+            if (dialect == SpecificationVersion.DRAFT_2019_09 && schemaNode.has("\$recursiveRef")) {
+                unsupportedReference("\$recursiveRef")
+            }
+            val resolved = if (legacy && references.isNotEmpty()) {
+                // Drafts 4-7 treat a reference object as the reference alone, ignoring siblings.
+                if (schemaNode.has("\$schema")) preserveDialect(dialect, references.single()) else references.single()
+            } else {
+                val siblings = JsonSchemaTraversal.mapChildren(schemaNode, dialect) { child, path ->
+                    val childDepth = if (path.first() in CHILD_INSTANCE_KEYWORDS) instanceDepth + 1 else instanceDepth
+                    resolveChild(child, context, childDepth)
+                } as ObjectNode
+                if (siblings.has("\$id") && context.baseUri != null) siblings.put("\$id", context.baseUri)
+                siblings.remove("\$ref")
+                if (dialect == SpecificationVersion.DRAFT_2020_12) siblings.remove("\$dynamicRef")
+                when {
+                    references.isEmpty() -> siblings
+                    siblings.isEmpty && references.size == 1 -> references.single()
+                    else -> {
+                        // Keep unevaluated* adjacent to all applicators, not in a separate allOf branch.
+                        val allOf = JsonNodeFactory.instance.arrayNode()
+                        siblings.get("allOf")?.let { existing ->
+                            if (!existing.isArray) throw JsonSchemaGenerationException(LocalizationBundle.message("validation.error.schema.invalid"))
+                            existing.forEach { allOf.add(it) }
+                        }
+                        references.forEach { allOf.add(it) }
+                        siblings.set<ObjectNode>("allOf", allOf)
+                    }
+                }
+            }
+            resolution.resolvedNodes[schemaNode] = resolved
+            return resolved
+        } finally {
+            resolution.activeDepths.remove(schemaNode)
         }
+    }
+
+    private fun preserveDialect(dialect: SpecificationVersion, target: JsonNode): JsonNode {
+        if (target !is ObjectNode || target.has("\$schema")) return target
+        return JsonNodeFactory.instance.objectNode().setAll<ObjectNode>(target).put("\$schema", dialect.dialectId)
     }
 
     private fun resolveSingleReference(
         referenceValue: String,
         currentDocumentContext: SchemaDocumentContext,
-        loadedDocumentContextByPath: MutableMap<Path, SchemaDocumentContext>,
-        loadedRemoteDocumentContextByUri: MutableMap<String, SchemaDocumentContext>,
-        resolutionStack: MutableSet<String>
-    ): JsonNode {
-        val referenceParts = referenceValue.split("#", limit = 2)
-        val target = referenceParts.first()
-        val fragment = if (referenceParts.size == 2) "#${referenceParts[1]}" else "#"
-        val targetUri = if (target.isEmpty()) currentDocumentContext.baseUri else {
-            resolveSchemaUri(target, currentDocumentContext.baseUri, currentDocumentContext.baseDirectory)
-        }
-        val referenceKey = "${targetUri ?: System.identityHashCode(currentDocumentContext.rootNode)}$fragment"
-        if (!resolutionStack.add(referenceKey)) {
-            throw JsonSchemaGenerationException("Recursive reference is not supported: $referenceValue", referenceValue)
-        }
+        resolution: Resolution
+    ): Pair<JsonNode, SchemaDocumentContext> {
+        val target = referenceValue.substringBefore('#')
         try {
-            val referencedContext = when {
-                target.isEmpty() -> currentDocumentContext
-                loadedRemoteDocumentContextByUri.containsKey(targetUri) -> loadedRemoteDocumentContextByUri.getValue(targetUri!!)
-                targetUri != null && isHttpUrl(targetUri) -> loadReferencedRemoteDocumentContext(
-                    targetUri, loadedRemoteDocumentContextByUri
-                )
-                targetUri != null && URI(targetUri).scheme == "file" -> loadReferencedDocumentContext(
-                    Paths.get(URI(targetUri)).toString(), currentDocumentContext,
-                    loadedDocumentContextByPath, loadedRemoteDocumentContextByUri
-                )
-                else -> throw JsonSchemaGenerationException(LocalizationBundle.message("validation.error.schema.reference.unsupported", referenceValue), referenceValue)
+            val rawFragment = referenceValue.substringAfter('#', "")
+            val fragment = "#" + decodeFragment(rawFragment)
+            if (target.isNotEmpty() || '%' in rawFragment) resolution.requiresInlining = true
+            val targetUri = if (target.isEmpty()) null else {
+                resolveSchemaUri(target, currentDocumentContext.baseUri, currentDocumentContext.baseDirectory)
             }
-            return resolveReferenceFragmentInDocumentContext(
-                referenceValue, referencedContext, loadedDocumentContextByPath,
-                fragment, loadedRemoteDocumentContextByUri, resolutionStack
-            )
-        } catch (cancellationException: CancellationException) {
-            throw cancellationException
-        } catch (cancellationException: ProcessCanceledException) {
-            throw cancellationException
+            val context = when {
+                targetUri == null -> currentDocumentContext
+                currentDocumentContext.isRemoteDocument && URI(targetUri).scheme.equals("file", ignoreCase = true) ->
+                    unsupportedReference(referenceValue)
+                targetUri in resolution.resources -> resolution.resources.getValue(targetUri)
+                isHttpUrl(targetUri) -> loadReferencedRemoteDocumentContext(targetUri, resolution, currentDocumentContext.dialect)
+                URI(targetUri).scheme == "file" -> loadReferencedDocumentContext(Paths.get(URI(targetUri)), resolution, currentDocumentContext.dialect)
+                else -> unsupportedReference(referenceValue)
+            }
+            val (node, document) = resolveFragmentReferenceWithFallback(context, fragment, resolution)
+            val isSchema = if (node.isBoolean && fragment.startsWith("#/")) {
+                val pointer = JsonPointer.compile(fragment.substring(1))
+                val container = document.rootNode.at(pointer.head())
+                resolution.booleanSchemaSlots[container]?.contains(pointer.last().matchingProperty) == true
+            } else document.contextsByNode.containsKey(node)
+            if (!isSchema) {
+                throw JsonSchemaGenerationException(LocalizationBundle.message("validation.error.schema.reference.target", referenceValue), referenceValue)
+            }
+            if (document !== context) resolution.requiresInlining = true
+            return node to (document.contextsByNode[node] ?: document)
+        } catch (_: ExternalDocumentLimitExceeded) {
+            expansionLimitExceeded()
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: ProcessCanceledException) {
+            throw exception
         } catch (exception: JsonSchemaGenerationException) {
             throw exception
         } catch (exception: Exception) {
             throw JsonSchemaGenerationException(LocalizationBundle.message("validation.error.schema.reference.unresolved", referenceValue), referenceValue, exception)
-        } finally {
-            resolutionStack.remove(referenceKey)
         }
-    }
-
-    private fun resolveReferenceFragmentInDocumentContext(
-        referenceFragment: String,
-        currentDocumentContext: SchemaDocumentContext,
-        loadedDocumentContextByPath: MutableMap<Path, SchemaDocumentContext>,
-        fragmentValue: String,
-        loadedRemoteDocumentContextByUri: MutableMap<String, SchemaDocumentContext>,
-        resolutionStack: MutableSet<String>
-    ): JsonNode {
-        val (resolvedFragmentNode, resolvedDocumentContext) = resolveFragmentReferenceWithFallback(
-            currentDocumentContext = currentDocumentContext,
-            fragmentValue = fragmentValue,
-            loadedRemoteDocumentContextByUri = loadedRemoteDocumentContextByUri
-        )
-        if ((!resolvedFragmentNode.isObject && !resolvedFragmentNode.isBoolean) ||
-            !resolvedDocumentContext.contextsByNode.containsKey(resolvedFragmentNode)
-        ) {
-            throw JsonSchemaGenerationException(LocalizationBundle.message("validation.error.schema.reference.target", referenceFragment), referenceFragment)
-        }
-        return resolveReferences(
-            schemaNode = resolvedFragmentNode,
-            currentDocumentContext = resolvedDocumentContext,
-            loadedDocumentContextByPath = loadedDocumentContextByPath,
-            loadedRemoteDocumentContextByUri = loadedRemoteDocumentContextByUri,
-            resolutionStack = resolutionStack
-        )
     }
 
     private fun resolveFragmentReferenceWithFallback(
-        currentDocumentContext: SchemaDocumentContext,
-        fragmentValue: String,
-        loadedRemoteDocumentContextByUri: MutableMap<String, SchemaDocumentContext>
+        context: SchemaDocumentContext,
+        fragment: String,
+        resolution: Resolution
     ): Pair<JsonNode, SchemaDocumentContext> {
-        return try {
-            resolveFragmentReference(
-                rootNode = currentDocumentContext.rootNode,
-                anchorNodes = currentDocumentContext.anchorNodes,
-                fragmentValue = fragmentValue
-            ) to currentDocumentContext
-        } catch (generationException: JsonSchemaGenerationException) {
-            val baseUri = currentDocumentContext.baseUri
-            if (baseUri == null || !isInvalidJsonPointerReference(generationException)) {
-                throw generationException
+        if (fragment == "#") return context.rootNode to context
+        val name = fragment.substring(1)
+        if (!name.startsWith('/')) {
+            context.anchorNodes[name]?.let { return it to context }
+        } else if (!INVALID_POINTER_ESCAPE.containsMatchIn(name)) {
+            val pointer = JsonPointer.compile(name)
+            val target = context.rootNode.at(pointer)
+            if (!target.isMissingNode) return target to context
+            if (context.baseUri != null) {
+                firstSchemaStoreMatch(context.baseUri) { uri ->
+                    val document = loadReferencedRemoteDocumentContext(uri, resolution, context.dialect)
+                    val fallback = document.rootNode.at(pointer)
+                    if (fallback.isMissingNode) null else fallback to document
+                }?.let { return it }
             }
-
-            val remoteReferenceFallbackUris = buildRemoteReferenceFallbackUris(baseUri)
-            remoteReferenceFallbackUris.forEach { remoteReferenceFallbackUri ->
-                try {
-                    val referencedDocumentContext = loadReferencedRemoteDocumentContext(
-                        referenceUri = remoteReferenceFallbackUri,
-                        loadedRemoteDocumentContextByUri = loadedRemoteDocumentContextByUri
-                    )
-                    return resolveFragmentReference(
-                        rootNode = referencedDocumentContext.rootNode,
-                        anchorNodes = referencedDocumentContext.anchorNodes,
-                        fragmentValue = fragmentValue
-                    ) to referencedDocumentContext
-                } catch (_: JsonSchemaGenerationException) {
-                    // Try next fallback URI.
-                }
-            }
-
-            throw generationException
         }
+        throw JsonSchemaGenerationException(LocalizationBundle.message("validation.error.schema.reference.unresolved", fragment), fragment)
+    }
+
+    internal fun <T : Any> firstSchemaStoreMatch(referenceUri: String, lookup: (String) -> T?): T? {
+        for (uri in buildRemoteReferenceFallbackUris(referenceUri)) {
+            try {
+                lookup(uri)?.let { return it }
+            } catch (_: IOException) {
+                continue
+            } catch (_: JsonSchemaGenerationException) {
+                continue
+            }
+        }
+        return null
     }
 
     private fun buildRemoteReferenceFallbackUris(referenceUri: String): List<String> {
@@ -272,7 +365,7 @@ class JsonSchemaNormalizer(private val project: Project) {
         val scheme = referenceUriValue.scheme ?: return emptyList()
         val host = referenceUriValue.host?.lowercase() ?: return emptyList()
         val path = referenceUriValue.path ?: return emptyList()
-        if (!host.contains("schemastore.org")) {
+        if (host != "schemastore.org" && !host.endsWith(".schemastore.org")) {
             return emptyList()
         }
 
@@ -309,273 +402,100 @@ class JsonSchemaNormalizer(private val project: Project) {
     }
 
     private fun loadReferencedDocumentContext(
-        fileReference: String,
-        currentDocumentContext: SchemaDocumentContext,
-        loadedDocumentContextByPath: MutableMap<Path, SchemaDocumentContext>,
-        loadedRemoteDocumentContextByUri: MutableMap<String, SchemaDocumentContext>
+        path: Path,
+        resolution: Resolution,
+        dialect: SpecificationVersion
     ): SchemaDocumentContext {
-        val referencedPath = resolveReferencePath(fileReference, currentDocumentContext.baseDirectory)
-        val normalizedReferencedPath = referencedPath.normalize()
-        loadedDocumentContextByPath[normalizedReferencedPath]?.let { return it }
-
-        if (!Files.exists(normalizedReferencedPath)) {
-            throw JsonSchemaGenerationException(
-                message = "Referenced schema file not found: $normalizedReferencedPath",
-                jsonPointer = fileReference
-            )
-        }
-
-        val schemaText = Files.readString(normalizedReferencedPath)
-        val referencedRootNode = try {
-            strictObjectMapper.readTree(schemaText)
-        } catch (exception: Exception) {
-            throw JsonSchemaGenerationException(
-                message = "Failed to parse referenced schema file: ${exception.message}",
-                jsonPointer = fileReference,
-                cause = exception
-            )
-        }
-
-        val documentContext = createDocumentContext(
-            referencedRootNode, normalizedReferencedPath.parent, normalizedReferencedPath.toUri().toString(),
-            loadedRemoteDocumentContextByUri
-        )
-        loadedDocumentContextByPath[normalizedReferencedPath] = documentContext
-        return documentContext
+        val normalizedPath = path.normalize()
+        resolution.files[normalizedPath]?.let { return it }
+        val limit = resolution.beginDocument()
+        if (!Files.isRegularFile(normalizedPath)) unsupportedReference(path.toString())
+        if (Files.size(normalizedPath) > limit) throw ExternalDocumentLimitExceeded()
+        // Bound the read as well: the file can grow between the size check and the read.
+        val bytes = Files.newInputStream(normalizedPath).use { it.readNBytes(limit + 1) }
+        resolution.accountDocument(bytes.size.toLong())
+        resolution.checkCancellation()
+        val root = validationService.parseStrictSchema(bytes.decodeToString(throwOnInvalidSequence = true))
+        val document = createDocumentContext(root, normalizedPath.parent, normalizedPath.toUri().toString(), resolution, dialect)
+        resolution.files[normalizedPath] = document
+        return document
     }
 
     private fun loadReferencedRemoteDocumentContext(
         referenceUri: String,
-        loadedRemoteDocumentContextByUri: MutableMap<String, SchemaDocumentContext>
+        resolution: Resolution,
+        dialect: SpecificationVersion
     ): SchemaDocumentContext {
-        loadedRemoteDocumentContextByUri[referenceUri]?.let { return it }
-
-        val schemaText = fetchRemoteSchemaText(referenceUri)
-        val referencedRootNode = try {
-            strictObjectMapper.readTree(schemaText)
-        } catch (exception: Exception) {
-            throw JsonSchemaGenerationException(
-                message = "Failed to parse referenced remote schema: ${exception.message}",
-                jsonPointer = referenceUri,
-                cause = exception
-            )
-        }
-
-        val documentContext = createDocumentContext(
-            referencedRootNode, null, referenceUri, loadedRemoteDocumentContextByUri
-        )
-        loadedRemoteDocumentContextByUri[referenceUri] = documentContext
-        return documentContext
-    }
-
-    private fun fetchRemoteSchemaText(referenceUri: String): String {
-        return JsonHttpConnection.withConnection(referenceUri) { connection ->
-            connection.requestMethod = "GET"
-            connection.connectTimeout = 10_000
-            connection.readTimeout = 15_000
-            connection.instanceFollowRedirects = true
-            connection.setRequestProperty("Accept", "application/schema+json, application/json;q=0.9, */*;q=0.8")
-
-            val responseCode = connection.responseCode
-            if (responseCode !in 200..299) {
-                connection.errorStream.use {
-                    throw IOException("Remote schema request failed with status code: $responseCode")
-                }
-            }
-            connection.inputStream.bufferedReader().use { reader ->
-                reader.readText()
-            }
-        }
-    }
-
-    private fun isInvalidJsonPointerReference(generationException: JsonSchemaGenerationException): Boolean {
-        return generationException.message?.startsWith("Invalid JSON pointer reference:") == true
+        resolution.resources[referenceUri]?.let { return it }
+        resolution.hasRemoteReferences = true
+        resolution.beginDocument()
+        val response = JsonHttpConnection.fetchSchema(referenceUri, resolution.checkCancellation)
+        resolution.checkCancellation()
+        resolution.accountDocument(utf8SizeBytes(response.text))
+        val root = validationService.parseStrictSchema(response.text)
+        val document = createDocumentContext(root, null, response.finalUrl, resolution, dialect)
+        resolution.resources[referenceUri] = document
+        return document
     }
 
     private fun isHttpUrl(target: String): Boolean {
-        return target.startsWith("http://") || target.startsWith("https://")
+        return target.startsWith("http://", ignoreCase = true) || target.startsWith("https://", ignoreCase = true)
     }
 
-    private fun resolveReferencePath(fileReference: String, baseDirectory: Path?): Path {
-        val referencePath = Paths.get(fileReference)
-        if (referencePath.isAbsolute) {
-            return referencePath
-        }
-
-        if (baseDirectory != null) {
-            return baseDirectory.resolve(referencePath)
-        }
-
-        val projectBasePath = project.basePath?.let { Paths.get(it) }
-        if (projectBasePath != null) {
-            return projectBasePath.resolve(referencePath)
-        }
-
-        throw JsonSchemaGenerationException(
-            message = "Unable to resolve relative file reference without project base path: $fileReference",
-            jsonPointer = fileReference
-        )
-    }
-
-    private fun resolveFragmentReference(
-        rootNode: JsonNode,
-        anchorNodes: Map<String, JsonNode>,
-        fragmentValue: String
-    ): JsonNode {
-        if (fragmentValue == "#" || fragmentValue.isBlank()) {
-            return rootNode
-        }
-
-        if (fragmentValue.startsWith("#/")) {
-            val pointerExpression = fragmentValue.removePrefix("#")
-            return resolveJsonPointer(rootNode, pointerExpression)
-        }
-
-        val anchorName = fragmentValue.removePrefix("#")
-        return anchorNodes[anchorName] ?: throw JsonSchemaGenerationException(
-            message = "Anchor not found: $fragmentValue",
-            jsonPointer = fragmentValue
-        )
-    }
-
-    private fun resolveJsonPointer(rootNode: JsonNode, pointerExpression: String): JsonNode {
-        if (pointerExpression == "") return rootNode
-        val tokens = pointerExpression.removePrefix("/").split("/")
-        var currentNode: JsonNode = rootNode
-        for (token in tokens) {
-            val unescapedToken = token
-                .replace("~1", "/")
-                .replace("~0", "~")
-            currentNode = when {
-                currentNode.isObject -> resolveObjectToken(currentNode, unescapedToken)
-                currentNode.isArray -> {
-                    val arrayIndex = unescapedToken.toIntOrNull() ?: -1
-                    currentNode.path(arrayIndex)
+    // URI fragments are not form data: a literal '+' is part of the key. Decode UTF-8
+    // exactly once, before splitting the JSON pointer and interpreting ~0 and ~1.
+    private fun decodeFragment(fragment: String): String {
+        if ('%' !in fragment) return fragment
+        val bytes = ByteArray(fragment.length / 3)
+        return buildString {
+            var index = 0
+            while (index < fragment.length) {
+                if (fragment[index] != '%') {
+                    append(fragment[index++])
+                    continue
                 }
-
-                else -> JsonNodeFactory.instance.missingNode()
+                var count = 0
+                while (index < fragment.length && fragment[index] == '%') {
+                    val high = fragment[index + 1].digitToInt(16)
+                    val low = fragment[index + 2].digitToInt(16)
+                    bytes[count++] = (high * 16 + low).toByte()
+                    index += 3
+                }
+                append(bytes.decodeToString(endIndex = count, throwOnInvalidSequence = true))
             }
+        }
+    }
 
-            if (currentNode.isMissingNode) {
-                throw JsonSchemaGenerationException(
-                    message = "Invalid JSON pointer reference: #$pointerExpression",
-                    jsonPointer = "#$pointerExpression"
-                )
+    private fun unsupportedReference(reference: String): Nothing = throw JsonSchemaGenerationException(
+        LocalizationBundle.message("validation.error.schema.reference.unsupported", reference), reference
+    )
+
+    private fun expansionLimitExceeded(): Nothing = throw JsonSchemaGenerationException(
+        LocalizationBundle.message("validation.error.schema.reference.limit"), "#"
+    )
+
+    // The shared reference graph is cheap to resolve but constraint pointers and downstream
+    // copies are per occurrence. Count those paths without first expanding the graph.
+    private fun checkExpansionSize(root: JsonNode, checkCancellation: () -> Unit) {
+        val sizes = IdentityHashMap<JsonNode, Int>()
+        fun size(node: JsonNode): Int {
+            if (!node.isContainerNode) return 1
+            sizes[node]?.let { return it }
+            checkCancellation()
+            var count = 1
+            for (child in node) {
+                count += size(child)
+                if (count > MAX_EXPANDED_NODES) expansionLimitExceeded()
             }
+            sizes[node] = count
+            return count
         }
-        return currentNode
+        size(root)
     }
 
-    private fun resolveObjectToken(objectNode: JsonNode, token: String): JsonNode {
-        val directNode = objectNode.path(token)
-        if (!directNode.isMissingNode) {
-            return directNode
-        }
-
-        val fallbackToken = when (token) {
-            "definitions" -> "\$defs"
-            "\$defs" -> "definitions"
-            "id" -> "\$id"
-            "\$id" -> "id"
-            else -> null
-        } ?: return JsonNodeFactory.instance.missingNode()
-
-        return objectNode.path(fallbackToken)
-    }
-
-    private fun collectAnchorNodes(schemaNode: JsonNode): Map<String, JsonNode> =
-        collectAnchorNodes(schemaNode, JsonSchemaTraversal.dialect(schemaNode))
-
-    private fun collectAnchorNodes(schemaNode: JsonNode, dialect: SpecificationVersion): Map<String, JsonNode> {
-        val anchorNodesByName = mutableMapOf<String, JsonNode>()
-        collectAnchorNodesRecursive(schemaNode, anchorNodesByName, dialect)
-        return anchorNodesByName
-    }
-
-    private fun collectAnchorNodesRecursive(
-        schemaNode: JsonNode,
-        anchorNodesByName: MutableMap<String, JsonNode>,
-        dialect: SpecificationVersion
-    ) {
-        for (keyword in ANCHOR_KEYWORDS) {
-            val anchorName = schemaNode.path(keyword).takeIf { it.isTextual }?.asText()
-            if (!anchorName.isNullOrBlank()) anchorNodesByName[anchorName] = schemaNode
-        }
-        JsonSchemaTraversal.forEachChild(schemaNode, dialect) { child, _ ->
-            if (!child.has("\$id")) collectAnchorNodesRecursive(child, anchorNodesByName, dialect)
-        }
-    }
-
-    private fun validateSchemaContradictions(
-        schemaNode: JsonNode,
-        jsonPointer: String,
-        inheritedDialect: SpecificationVersion = SpecificationVersion.DRAFT_2020_12
-    ) {
-        if (!schemaNode.isObject) {
-            return
-        }
-
-        val minimumLength = schemaNode.path("minLength").takeIf { it.isInt }?.asInt()
-        val maximumLength = schemaNode.path("maxLength").takeIf { it.isInt }?.asInt()
-        if (minimumLength != null && maximumLength != null && minimumLength > maximumLength) {
-            throw JsonSchemaGenerationException(
-                message = "Invalid schema: minLength cannot be greater than maxLength.",
-                jsonPointer = jsonPointer
-            )
-        }
-
-        val minimumItems = schemaNode.path("minItems").takeIf { it.isInt }?.asInt()
-        val maximumItems = schemaNode.path("maxItems").takeIf { it.isInt }?.asInt()
-        if (minimumItems != null && maximumItems != null && minimumItems > maximumItems) {
-            throw JsonSchemaGenerationException(
-                message = "Invalid schema: minItems cannot be greater than maxItems.",
-                jsonPointer = jsonPointer
-            )
-        }
-
-        val minimumProperties = schemaNode.path("minProperties").takeIf { it.isInt }?.asInt()
-        val maximumProperties = schemaNode.path("maxProperties").takeIf { it.isInt }?.asInt()
-        if (minimumProperties != null && maximumProperties != null && minimumProperties > maximumProperties) {
-            throw JsonSchemaGenerationException(
-                message = "Invalid schema: minProperties cannot be greater than maxProperties.",
-                jsonPointer = jsonPointer
-            )
-        }
-
-        val minimumContains = schemaNode.path("minContains").takeIf { it.isInt }?.asInt()
-        val maximumContains = schemaNode.path("maxContains").takeIf { it.isInt }?.asInt()
-        if (minimumContains != null && maximumContains != null && minimumContains > maximumContains) {
-            throw JsonSchemaGenerationException(
-                message = "Invalid schema: minContains cannot be greater than maxContains.",
-                jsonPointer = jsonPointer
-            )
-        }
-
-        val minimumValue = schemaNode.path("minimum").takeIf { it.isNumber }?.decimalValue()
-        val maximumValue = schemaNode.path("maximum").takeIf { it.isNumber }?.decimalValue()
-        val exclusiveMinimumValue = schemaNode.path("exclusiveMinimum").takeIf { it.isNumber }?.decimalValue()
-        val exclusiveMaximumValue = schemaNode.path("exclusiveMaximum").takeIf { it.isNumber }?.decimalValue()
-        val lowerBound = exclusiveMinimumValue ?: minimumValue
-        val upperBound = exclusiveMaximumValue ?: maximumValue
-        if (lowerBound != null && upperBound != null && lowerBound > upperBound) {
-            throw JsonSchemaGenerationException(
-                message = "Invalid schema: lower numeric bound cannot be greater than upper numeric bound.",
-                jsonPointer = jsonPointer
-            )
-        }
-
-        if (schemaNode.path("enum").isArray && schemaNode.path("enum").size() == 0) {
-            throw JsonSchemaGenerationException(
-                message = "Invalid schema: enum array cannot be empty.",
-                jsonPointer = jsonPointer
-            )
-        }
-
-        val dialect = JsonSchemaTraversal.dialect(schemaNode, inheritedDialect)
-        JsonSchemaTraversal.forEachChild(schemaNode, dialect) { child, path ->
-            val childPointer = path.fold(jsonPointer) { pointer, token -> buildJsonPointer(pointer, token) }
-            validateSchemaContradictions(child, childPointer, dialect)
-        }
+    private fun JsonNode.nonNegativeInt(): Int? {
+        if (!isNumber || !canConvertToInt() || !canConvertToExactIntegral()) return null
+        return intValue().takeIf { it >= 0 }
     }
 
     fun createConstraint(schemaNode: JsonNode, jsonPointer: String): JsonSchemaConstraint {
@@ -733,22 +653,19 @@ class JsonSchemaNormalizer(private val project: Project) {
             allowsUnevaluatedProperties = !unevaluatedPropertiesNode.isBoolean || unevaluatedPropertiesNode.booleanValue(),
             dependentRequiredProperties = dependentRequiredProperties,
             dependentSchemaConstraints = dependentSchemaConstraints,
-            minimumProperties = schemaNode.path("minProperties").takeIf { it.isInt }?.asInt(),
-            maximumProperties = schemaNode.path("maxProperties").takeIf { it.isInt }?.asInt()
+            minimumProperties = schemaNode.path("minProperties").nonNegativeInt(),
+            maximumProperties = schemaNode.path("maxProperties").nonNegativeInt()
         )
     }
 
     private fun createArrayConstraint(schemaNode: JsonNode, jsonPointer: String): ArraySchemaConstraint {
-        val prefixItemConstraints = schemaNode.path("prefixItems")
-            .takeIf { it.isArray }
-            ?.mapIndexed { index, itemSchemaNode ->
-                createConstraint(itemSchemaNode, buildJsonPointer(jsonPointer, "prefixItems", index.toString()))
-            }
-            ?: emptyList()
-
-        val itemSchemaNode = schemaNode.path("items")
+        val tuple = schemaNode.path("items").isArray
+        val prefixKeyword = if (tuple) "items" else "prefixItems"
+        val prefixItemConstraints = normalizeKeywordArray(schemaNode, prefixKeyword, jsonPointer)
+        val itemKeyword = if (tuple) "additionalItems" else "items"
+        val itemSchemaNode = schemaNode.path(itemKeyword)
         val itemConstraint = if (itemSchemaNode.isObject || itemSchemaNode.isBoolean) {
-            createConstraint(itemSchemaNode, buildJsonPointer(jsonPointer, "items"))
+            createConstraint(itemSchemaNode, buildJsonPointer(jsonPointer, itemKeyword))
         } else {
             null
         }
@@ -773,11 +690,11 @@ class JsonSchemaNormalizer(private val project: Project) {
             prefixItemConstraints = prefixItemConstraints,
             itemConstraint = itemConstraint,
             containsConstraint = containsConstraint,
-            minimumItems = schemaNode.path("minItems").takeIf { it.isInt }?.asInt(),
-            maximumItems = schemaNode.path("maxItems").takeIf { it.isInt }?.asInt(),
+            minimumItems = schemaNode.path("minItems").nonNegativeInt(),
+            maximumItems = schemaNode.path("maxItems").nonNegativeInt(),
             uniqueItems = schemaNode.path("uniqueItems").takeIf { it.isBoolean }?.booleanValue() ?: false,
-            minimumContains = schemaNode.path("minContains").takeIf { it.isInt }?.asInt(),
-            maximumContains = schemaNode.path("maxContains").takeIf { it.isInt }?.asInt(),
+            minimumContains = schemaNode.path("minContains").nonNegativeInt(),
+            maximumContains = schemaNode.path("maxContains").nonNegativeInt(),
             unevaluatedItemsConstraint = unevaluatedItemsConstraint,
             allowsUnevaluatedItems = !unevaluatedItemsNode.isBoolean || unevaluatedItemsNode.booleanValue()
         )
@@ -787,8 +704,8 @@ class JsonSchemaNormalizer(private val project: Project) {
         return StringSchemaConstraint(
             jsonPointer = jsonPointer,
             schemaNode = schemaNode,
-            minimumLength = schemaNode.path("minLength").takeIf { it.isInt }?.asInt(),
-            maximumLength = schemaNode.path("maxLength").takeIf { it.isInt }?.asInt(),
+            minimumLength = schemaNode.path("minLength").nonNegativeInt(),
+            maximumLength = schemaNode.path("maxLength").nonNegativeInt(),
             patternExpression = schemaNode.path("pattern").takeIf { it.isTextual }?.asText(),
             formatName = schemaNode.path("format").takeIf { it.isTextual }?.asText()
         )
@@ -868,12 +785,16 @@ class JsonSchemaNormalizer(private val project: Project) {
         }
     }
 
-    @Suppress("unused")
-    private fun asBigDecimal(numberNode: JsonNode): BigDecimal? {
-        return if (numberNode.isNumber) numberNode.decimalValue() else null
-    }
-
     companion object {
-        private val ANCHOR_KEYWORDS = arrayOf("\$anchor", "\$dynamicAnchor")
+        private const val MAX_EXTERNAL_DOCUMENTS = 64
+        private const val MAX_EXTERNAL_BYTES = 32 * 1024 * 1024
+        private const val MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
+        private const val MAX_RESOLUTION_DEPTH = 128
+        private const val MAX_EXPANDED_NODES = 100_000
+        private val INVALID_POINTER_ESCAPE = Regex("~(?![01])")
+        private val CHILD_INSTANCE_KEYWORDS = setOf(
+            "properties", "patternProperties", "additionalProperties", "unevaluatedProperties",
+            "items", "prefixItems", "additionalItems", "unevaluatedItems", "contains"
+        )
     }
 }

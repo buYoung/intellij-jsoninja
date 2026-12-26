@@ -3,15 +3,22 @@ package com.livteam.jsoninja.actions
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
-import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.application.EDT
+import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.DumbAwareAction
-import com.intellij.openapi.project.Project
 import com.livteam.jsoninja.LocalizationBundle
 import com.livteam.jsoninja.icons.JsoninjaIcons
-import com.livteam.jsoninja.ui.component.main.JsoninjaPanelPresenter
+import com.livteam.jsoninja.services.JsonObjectMapperService
+import com.livteam.jsoninja.services.JsoninjaCoroutineScopeService
+import com.livteam.jsoninja.settings.JsoninjaSettingsState
 import com.livteam.jsoninja.ui.dialog.LargeFileWarningDialog
 import com.livteam.jsoninja.ui.dialog.convertType.ConvertTypeDialog
+import com.livteam.jsoninja.ui.dialog.convertType.ConvertTypeInputSeedResolver
+import com.livteam.jsoninja.utils.ConvertResultUtils
+import com.livteam.jsoninja.utils.utf8SizeBytes
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 open class TypeConversionAction(
     actionTextKey: String = "action.type.conversion.text",
@@ -26,34 +33,60 @@ open class TypeConversionAction(
         else -> JsoninjaIcons.ConvertTypeIconV3
     },
 ) {
-    private data class ConvertActionContext(
-        val project: Project,
-        val seedText: String,
-        val panelPresenter: JsoninjaPanelPresenter?,
-        val targetEditor: Editor?,
-        val sourceFileExtension: String?,
-    )
-
     override fun actionPerformed(event: AnActionEvent) {
-        val actionContext = resolveActionContext(event) ?: return
-        val shouldProceed = LargeFileWarningDialog.showWarningIfNeeded(
-            project = actionContext.project,
-            fileSizeBytes = actionContext.seedText.toByteArray().size.toLong(),
-            messageKey = "warning.large.file.convert.message",
-            thresholdBytesOverride = 1024L * 1024L,
-        )
-        if (!shouldProceed) {
-            return
+        val project = event.project ?: return
+        val panel = JsonHelperActionUtils.getPanel(event)
+        val panelEditor = panel?.presenter?.getCurrentEditor()
+        if (panel != null && panelEditor == null) return
+        val editor = if (panelEditor != null) {
+            panelEditor.editor.editor?.takeIf { panelEditor.isTextMode() }
+        } else {
+            event.getData(CommonDataKeys.EDITOR)
         }
+        if (editor?.isDisposed == true) return
+        val document = editor?.document ?: panelEditor?.editor?.document ?: return
+        val stamp = document.modificationStamp
+        val target = editor?.let { ConvertResultUtils.EditorTarget(it) }
+        val caret = editor?.caretModel?.primaryCaret
+        val snapshot = document.immutableCharSequence
+        val seed = if (caret != null && caret.hasSelection()) {
+            snapshot.subSequence(caret.selectionStart, caret.selectionEnd)
+        } else {
+            snapshot
+        }
+        val extension = if (panel != null) {
+            panel.presenter.getTabsPresenter().getCurrentFileExtension() ?: "json5"
+        } else {
+            FileDocumentManager.getInstance().getFile(document)?.extension
+                ?: event.getData(CommonDataKeys.VIRTUAL_FILE)?.extension
+        }
+        fun isCurrent(): Boolean = !project.isDisposed && document.modificationStamp == stamp &&
+            target?.isCurrent() != false && (panel == null || (!panel.isDisposed && panel.presenter.getCurrentEditor() === panelEditor))
 
-        ConvertTypeDialog(
-            project = actionContext.project,
-            seedText = actionContext.seedText,
-            forcedTabIndex = forcedTabIndex,
-            panelPresenter = actionContext.panelPresenter,
-            targetEditor = actionContext.targetEditor,
-            sourceFileExtension = actionContext.sourceFileExtension,
-        ).show()
+        val settings = JsoninjaSettingsState.getInstance(project)
+        // A UTF-16 code unit needs at most three UTF-8 bytes, including surrogate pairs.
+        val checkSize = settings.showLargeFileWarning && seed.length * 3L >= settings.largeFileThresholdMB * 1024L * 1024L
+        project.service<JsoninjaCoroutineScopeService>().launch {
+            if (checkSize) {
+                val size = withContext(Dispatchers.Default) { utf8SizeBytes(seed) }
+                val proceed = withContext(Dispatchers.EDT) {
+                    isCurrent() && LargeFileWarningDialog.showWarningIfNeeded(
+                        project = project,
+                        fileSizeBytes = size,
+                        messageKey = "warning.large.file.convert.message",
+                    )
+                }
+                if (!proceed) return@launch
+            }
+            val resolution = withContext(Dispatchers.Default) {
+                ConvertTypeInputSeedResolver(service<JsonObjectMapperService>())
+                    .resolve(seed.toString(), extension, forcedTabIndex)
+            }
+            withContext(Dispatchers.EDT) {
+                if (!isCurrent()) return@withContext
+                ConvertTypeDialog(project, resolution, panel, target, extension).show()
+            }
+        }
     }
 
     override fun update(event: AnActionEvent) {
@@ -74,40 +107,5 @@ open class TypeConversionAction(
         if (event.getData(CommonDataKeys.EDITOR) != null) return true
         val panelPresenter = JsonHelperActionUtils.getPanel(event)?.presenter ?: return false
         return panelPresenter.getCurrentEditor() != null
-    }
-
-    private fun resolveActionContext(event: AnActionEvent): ConvertActionContext? {
-        val project = event.project ?: return null
-        val editor = event.getData(CommonDataKeys.EDITOR)
-        val panelPresenter = JsonHelperActionUtils.getPanel(event)?.presenter
-
-        if (editor != null) {
-            val selectionModel = editor.selectionModel
-            val seedText = if (selectionModel.hasSelection()) {
-                selectionModel.selectedText.orEmpty()
-            } else {
-                editor.document.text
-            }
-            val sourceFileExtension = event.getData(CommonDataKeys.VIRTUAL_FILE)?.extension
-                ?: FileDocumentManager.getInstance().getFile(editor.document)?.extension
-            return ConvertActionContext(
-                project = project,
-                seedText = seedText,
-                panelPresenter = panelPresenter,
-                targetEditor = editor,
-                sourceFileExtension = sourceFileExtension,
-            )
-        }
-
-        val panelEditor = panelPresenter?.getCurrentEditor()
-        return panelEditor?.let {
-            ConvertActionContext(
-                project = project,
-                seedText = it.getText(),
-                panelPresenter = panelPresenter,
-                targetEditor = null,
-                sourceFileExtension = null,
-            )
-        }
     }
 }

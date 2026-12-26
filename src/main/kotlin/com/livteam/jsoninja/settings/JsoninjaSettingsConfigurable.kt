@@ -1,12 +1,14 @@
 package com.livteam.jsoninja.settings
 
 import com.intellij.CommonBundle
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.components.service
 import com.intellij.openapi.options.BoundSearchableConfigurable
+import com.intellij.openapi.options.ConfigurationException
+import com.intellij.openapi.options.SearchableConfigurable
+import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.ui.DialogPanel
-import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
 import com.intellij.ui.ColoredListCellRenderer
 import com.intellij.ui.components.JBCheckBox
@@ -25,9 +27,9 @@ import com.livteam.jsoninja.model.JsonFormatState
 import com.livteam.jsoninja.model.JsonIconPack
 import com.livteam.jsoninja.model.JsonQueryType
 import com.livteam.jsoninja.services.OnboardingService
+import javax.swing.JButton
 import javax.swing.JList
 import javax.swing.ListCellRenderer
-import javax.swing.SwingUtilities
 
 class JsoninjaSettingsConfigurable(private val project: Project) : BoundSearchableConfigurable(
     displayName = LocalizationBundle.message("settings.display.name"),
@@ -40,14 +42,15 @@ class JsoninjaSettingsConfigurable(private val project: Project) : BoundSearchab
     private var sortKeys: Boolean = false
     private var defaultFormatState: JsonFormatState = JsonFormatState.PRETTIFY
     private var pasteFormatState: JsonFormatState = JsonFormatState.PRETTIFY
-    private var diffDisplayMode: JsonDiffDisplayMode = JsonDiffDisplayMode.EDITOR_TAB
+    private var diffDisplayMode: JsonDiffDisplayMode = JsonDiffDisplayMode.WINDOW
     private var diffSortKeys: Boolean = false
     private var jsonQueryType: JsonQueryType = JsonQueryType.JAYWAY_JSONPATH
     private var iconPack: JsonIconPack = JsonIconPack.VERSION_3
     private var showLargeFileWarning: Boolean = true
     private var largeFileThresholdMB: Int = 10
 
-    private var mainDialogPanel: DialogPanel? = null
+    private var initialSyncEnabled = false
+    private lateinit var initialValues: JsoninjaSettingsData
 
     init {
         loadFromSettings()
@@ -122,48 +125,81 @@ class JsoninjaSettingsConfigurable(private val project: Project) : BoundSearchab
             separator()
 
             row {
-                button(LocalizationBundle.message("settings.onboarding.start.tutorial")) {
-                    startTutorialFromSettings()
+                button(LocalizationBundle.message("settings.onboarding.start.tutorial")) { event ->
+                    // The tutorial uses the tool window; leave closing the settings dialog to the IDE.
+                    if (ModalityState.current() != ModalityState.nonModal()) {
+                        (event.source as? JButton)?.apply {
+                            text = LocalizationBundle.message("settings.onboarding.start.pending")
+                            isEnabled = false
+                        }
+                    }
+                    project.service<OnboardingService>().startTutorial()
                 }
             }
-        }.also { mainDialogPanel = it }
+        }
     }
 
     override fun apply() {
         super.apply()
 
-        val activeSettings = JsoninjaSettingsState.setSettingsSyncEnabled(project, settingsSyncEnabled)
-        activeSettings.indentSize = indentSize
-        activeSettings.sortKeys = sortKeys
-        activeSettings.jsonFormatState = defaultFormatState.name
-        activeSettings.pasteFormatState = pasteFormatState.name
-        activeSettings.diffDisplayMode = diffDisplayMode.name
-        activeSettings.diffSortKeys = diffSortKeys
-        activeSettings.jsonQueryType = jsonQueryType.name
-        activeSettings.iconPack = iconPack.name
-        activeSettings.showLargeFileWarning = showLargeFileWarning
-        activeSettings.largeFileThresholdMB = largeFileThresholdMB
-
-        ProjectManager.getInstance().openProjects
-            .filter { !it.isDisposed }
-            .forEach { openProject ->
-                openProject.messageBus.syncPublisher(JsoninjaSettingsListener.TOPIC).onSettingsChanged(activeSettings)
-            }
+        val edited = formValues()
+        val applied = JsoninjaSettingsState.getInstance(project).applySettings(
+            syncEnabled = settingsSyncEnabled.takeIf { it != initialSyncEnabled },
+            update = { applyFormChanges(initialValues, edited) },
+            resolveConflict = ::resolveSyncConflict
+        )
+        if (!applied) {
+            // Restore the binding baseline, not the controls: the draft must remain editable.
+            loadFromSettings(initialValues, initialSyncEnabled)
+            throw ConfigurationException(LocalizationBundle.message("settings.sync.not.applied"))
+        }
+        reset()
     }
+
+    private fun resolveSyncConflict(enableSync: Boolean): SyncConflictChoice {
+        val message = if (enableSync) {
+            LocalizationBundle.message("settings.sync.conflict.synced")
+        } else {
+            LocalizationBundle.message("settings.sync.conflict.local")
+        }
+        return when (Messages.showYesNoCancelDialog(
+            project,
+            message,
+            LocalizationBundle.message("settings.display.name"),
+            LocalizationBundle.message("settings.sync.use.current"),
+            LocalizationBundle.message("settings.sync.use.saved"),
+            CommonBundle.getCancelButtonText(),
+            Messages.getQuestionIcon()
+        )) {
+            Messages.YES -> SyncConflictChoice.USE_CURRENT
+            Messages.NO -> SyncConflictChoice.USE_SAVED
+            else -> SyncConflictChoice.CANCEL
+        }
+    }
+
+    private fun formValues() = JsoninjaSettingsData(
+        indentSize = indentSize,
+        sortKeys = sortKeys,
+        jsonFormatState = defaultFormatState.name,
+        pasteFormatState = pasteFormatState.name,
+        diffDisplayMode = diffDisplayMode.name,
+        diffSortKeys = diffSortKeys,
+        jsonQueryType = jsonQueryType.name,
+        iconPack = iconPack.name,
+        showLargeFileWarning = showLargeFileWarning,
+        largeFileThresholdMB = largeFileThresholdMB
+    )
 
     override fun reset() {
         loadFromSettings()
         super.reset()
     }
 
-    override fun disposeUIResources() {
-        mainDialogPanel = null
-        super.disposeUIResources()
-    }
-
-    private fun loadFromSettings() {
-        val activeSettings = JsoninjaSettingsState.getInstance(project)
-        settingsSyncEnabled = JsoninjaSettingsState.isSettingsSyncEnabled()
+    private fun loadFromSettings(
+        activeSettings: JsoninjaSettingsData = JsoninjaSettingsState.getInstance(project).snapshot(),
+        syncEnabled: Boolean = JsoninjaSettingsState.isSettingsSyncEnabled()
+    ) {
+        settingsSyncEnabled = syncEnabled
         indentSize = activeSettings.indentSize.coerceIn(0, 32)
         sortKeys = activeSettings.sortKeys
         val parsedDefaultFormat = JsonFormatState.fromString(activeSettings.jsonFormatState)
@@ -173,41 +209,15 @@ class JsoninjaSettingsConfigurable(private val project: Project) : BoundSearchab
             parsedDefaultFormat
         }
         pasteFormatState = JsonFormatState.fromString(activeSettings.pasteFormatState)
-        diffDisplayMode = runCatching { JsonDiffDisplayMode.valueOf(activeSettings.diffDisplayMode) }
-            .getOrDefault(JsonDiffDisplayMode.EDITOR_TAB)
+        diffDisplayMode = JsonDiffDisplayMode.entries.find { it.name == activeSettings.diffDisplayMode }
+            ?: JsonDiffDisplayMode.WINDOW
         diffSortKeys = activeSettings.diffSortKeys
         jsonQueryType = JsonQueryType.fromString(activeSettings.jsonQueryType)
         iconPack = JsonIconPack.fromPersistedValue(activeSettings.iconPack)
         showLargeFileWarning = activeSettings.showLargeFileWarning
         largeFileThresholdMB = activeSettings.largeFileThresholdMB.coerceIn(1, 100)
-    }
-
-    private fun startTutorialFromSettings() {
-        if (isModified) {
-            val choice = Messages.showYesNoCancelDialog(
-                project,
-                LocalizationBundle.message("settings.unsaved.changes.message"),
-                LocalizationBundle.message("settings.unsaved.changes.title"),
-                LocalizationBundle.message("settings.unsaved.changes.apply"),
-                LocalizationBundle.message("settings.unsaved.changes.discard"),
-                CommonBundle.getCancelButtonText(),
-                Messages.getQuestionIcon()
-            )
-            when (choice) {
-                Messages.YES -> apply()
-                Messages.NO -> reset()
-                else -> return
-            }
-        }
-
-        val sourceComponent = mainDialogPanel
-        val dialogWrapper = sourceComponent?.let { DialogWrapper.findInstance(it) }
-        if (dialogWrapper != null) {
-            dialogWrapper.close(DialogWrapper.OK_EXIT_CODE)
-        } else {
-            sourceComponent?.let { SwingUtilities.getWindowAncestor(it)?.dispose() }
-        }
-        project.service<OnboardingService>().startTutorial()
+        initialSyncEnabled = syncEnabled
+        initialValues = formValues()
     }
 
     private fun createFormatStateRenderer() = textListCellRenderer<JsonFormatState?> { value ->
@@ -266,5 +276,25 @@ class JsoninjaSettingsConfigurable(private val project: Project) : BoundSearchab
 
     companion object {
         private const val CONFIGURABLE_ID = "com.livteam.jsoninja.settings.JsoninjaSettingsConfigurable"
+
+        internal fun show(project: Project) {
+            // The class-based lookup instantiates unrelated settings pages on the EDT.
+            ShowSettingsUtil.getInstance().showSettingsDialog(
+                project, { it is SearchableConfigurable && it.id == CONFIGURABLE_ID }, null
+            )
+        }
     }
+}
+
+private fun JsoninjaSettingsData.applyFormChanges(initial: JsoninjaSettingsData, edited: JsoninjaSettingsData) {
+    if (edited.indentSize != initial.indentSize) indentSize = edited.indentSize
+    if (edited.sortKeys != initial.sortKeys) sortKeys = edited.sortKeys
+    if (edited.jsonFormatState != initial.jsonFormatState) jsonFormatState = edited.jsonFormatState
+    if (edited.pasteFormatState != initial.pasteFormatState) pasteFormatState = edited.pasteFormatState
+    if (edited.diffDisplayMode != initial.diffDisplayMode) diffDisplayMode = edited.diffDisplayMode
+    if (edited.diffSortKeys != initial.diffSortKeys) diffSortKeys = edited.diffSortKeys
+    if (edited.jsonQueryType != initial.jsonQueryType) jsonQueryType = edited.jsonQueryType
+    if (edited.iconPack != initial.iconPack) iconPack = edited.iconPack
+    if (edited.showLargeFileWarning != initial.showLargeFileWarning) showLargeFileWarning = edited.showLargeFileWarning
+    if (edited.largeFileThresholdMB != initial.largeFileThresholdMB) largeFileThresholdMB = edited.largeFileThresholdMB
 }

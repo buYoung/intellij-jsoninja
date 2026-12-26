@@ -1,84 +1,51 @@
-# JSON Ninja
+# JSONinja
 
 ![빌드 상태](https://github.com/buYoung/intellij-jsoninja/workflows/Build/badge.svg)
-[![버전](https://img.shields.io/jetbrains/plugin/v/26715.svg)](https://plugins.jetbrains.com/plugin/26715)
-[![다운로드](https://img.shields.io/jetbrains/plugin/d/26715.svg)](https://plugins.jetbrains.com/plugin/26715)
+[![버전](https://img.shields.io/jetbrains/plugin/v/26715.svg)](https://plugins.jetbrains.com/plugin/26715-jsoninja)
+[![다운로드](https://img.shields.io/jetbrains/plugin/d/26715.svg)](https://plugins.jetbrains.com/plugin/26715-jsoninja)
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/C0C21TTT0W)
 
-
-## 소개
-
-JSON Ninja는 JetBrains IDE를 위한 JSON 처리 플러그인입니다. 이 플러그인은 개발자들이 JSON 데이터를 더 쉽게 다룰 수 있도록 다음과 같은 핵심 기능들을 제공합니다:
-
-### 주요 기능
-
-- **JSON Prettify**: 
-  - JSON 데이터를 보기 좋게 포맷팅
-  - (+1.0.3) 붙여넣기시 자동 포멧팅
-- **JSON Uglify**: JSON 데이터를 한 줄로 압축
-- **JSON Escape**: JSON 문자열 이스케이프 처리
-- **JSON Unescape**: 이스케이프된 JSON 문자열을 원래 형태로 복원
-- **JMES Path / Jayway JsonPath**: JSON 데이터 내에서 선택 가능한 쿼리 엔진으로 고급 검색 및 필터링
-- **JSON Diff Viewer**: 에디터 탭 또는 별도 창에서 자동 포맷팅·정렬 옵션을 포함한 JSON 비교
-- **멀티탭 JSON 에디터**: 툴 윈도우에서 탭 추가/닫기로 여러 JSON 문서를 동시에 관리
-- **JSON Generator**: 루트 타입, 깊이, 속성/요소 개수를 설정해 샘플 JSON 생성
-- **Copy JSON Query**: 커서 위치 요소의 JsonPath/JMESPath를 컨텍스트 메뉴/hover로 빠르게 복사
-- **대용량 처리 가드레일**: 붙여넣기 전처리와 Diff 포맷팅 시 크기 검증 및 선택적 경고 지원
-
-## 개발 체크리스트
-- [x] [IntelliJ Platform Plugin Template][template] 프로젝트 생성 완료
-- [x] [템플릿 문서][template] 검토
-- [x] [pluginGroup](./gradle.properties)과 [pluginName](./gradle.properties), [plugin.xml의 id](./src/main/resources/META-INF/plugin.xml)와 [소스 패키지](./src/main/kotlin) 수정
-- [x] `README`의 플러그인 설명 수정 ([참고][docs:plugin-description])
-- [x] [법적 동의사항](https://plugins.jetbrains.com/docs/marketplace/legal-agreements.html?from=IJPluginTemplate) 검토
-- [x] 처음으로 [플러그인 수동 배포](https://plugins.jetbrains.com/docs/intellij/publishing-plugin.html?from=IJPluginTemplate)
-- [x] 위의 README 배지에 `MARKETPLACE_ID` 설정. JetBrains Marketplace에 플러그인이 게시된 후 얻을 수 있음
-- [ ] [플러그인 서명](https://plugins.jetbrains.com/docs/intellij/plugin-signing.html?from=IJPluginTemplate) 관련 [시크릿](https://github.com/JetBrains/intellij-platform-plugin-template#environment-variables) 설정
-- [ ] [배포 토큰](https://plugins.jetbrains.com/docs/marketplace/plugin-upload.html?from=IJPluginTemplate) 설정
-- [ ] 새로운 기능과 수정사항에 대한 알림을 받기 위해 [IntelliJ Platform Plugin Template][template]의 <kbd>Watch</kbd> 버튼 클릭
+[English](README.md)
 
 <!-- Plugin description -->
-JSONinja는 JetBrains IDE를 위한 강력한 JSON 처리 플러그인입니다.
-JSON 데이터 조작을 위한 고급 도구를 제공하여, 개발 워크플로우를 방해하지 않으면서 효율적으로 작업할 수 있습니다.
+JSONinja는 JetBrains IDE에서 API 응답을 살펴보고 설정 파일을 비교하거나 샘플 JSON을 만들 때 쓰는 플러그인입니다.
 
-주요 기능:  
-• JSON Prettify: 가독성 향상을 위한 JSON 데이터 포맷팅  
-• JSON Uglify: 전송이나 저장을 위해 JSON 데이터를 한 줄로 압축  
-• JSON Escape/Unescape: 이스케이프된 JSON 문자열 처리 및 복원  
-• JMES Path / Jayway JsonPath 지원: 복잡한 JSON 데이터 내에서 특정 값 검색 및 필터링  
-• JSON Diff Viewer: 자동 포맷팅과 함께 에디터 탭/별도 창에서 비교  
-• 멀티탭 인터페이스: 여러 JSON 문서를 동시에 작업  
-• JSON Generator: 루트 타입, 깊이, 속성/요소 개수를 설정해 샘플 JSON 생성  
-• Copy JSON Query: 현재 커서 위치의 JsonPath/JMESPath를 빠르게 복사  
-• 고급 포맷팅 옵션: 들여쓰기 크기, 키 정렬, compact 배열, 붙여넣기 포맷 지정  
-
-[개발 중인 기능]
-• JSON 스키마 지원  
-• JSON을 다양한 형식으로 변환하는 기능  
-• 히스토리 및 즐겨찾기 관리  
-
-JSONinja는 REST API 응답 분석, 구성 파일 편집, 데이터 변환 작업 수행에 이상적입니다. 직관적이고 효율적인 인터페이스를 통해 JSON 관련 작업을 간소화하세요!
-
-**JSONinja의 탄생** 😄
-신뢰할 수 있는 JSON 도구의 필요성에서 영감을 받았습니다! IDE 업데이트 후 기존 솔루션과의 호환성 문제에 직면했을 때, 우리는 새로운 것을 만들 기회를 발견했습니다. 개발 과정이 예상보다 조금 길어졌지만, 마침내 JSONinja를 커뮤니티와 공유하게 되어 기쁩니다. 때로는 최고의 도구는 개인적인 필요에서 탄생합니다!  
+- **데이터 탐색:** JSON·JSON5 파일의 사본을 열거나 API에서 JSON을 불러옵니다. 여러 문서를 탭별로 열고 텍스트 보기와 트리 보기를 전환할 수 있습니다.
+- **JSON 서식:** JSON을 들여쓰거나 한 줄로 압축하고, 문자열을 이스케이프하거나 해제합니다. 들여쓰기 너비, 키 정렬, 배열 한 줄 표시, 붙여넣을 때 적용할 서식을 설정할 수 있습니다.
+- **쿼리:** Jayway JsonPath, JMESPath, jq(jackson-jq)로 데이터를 필터링하고, 선택한 쿼리 언어에 맞춰 필드 경로를 복사합니다.
+- **문서 비교:** 편집기 탭이나 별도 창에서 두 JSON 문서를 비교합니다. 키를 정렬하거나 배열 순서를 무시할 수 있습니다.
+- **샘플 생성:** 루트 타입, 깊이, 필드 수나 배열 길이를 지정해 무작위 데이터를 만듭니다. JSON Schema로 샘플을 만들 때는 스키마를 붙여넣거나 URL 또는 SchemaStore에서 불러옵니다.
+- **타입 변환:** JSON에서 타입 선언을 추론하거나 타입 선언에서 샘플 JSON을 만듭니다. 지원하는 언어와 형식은 Kotlin, Java, TypeScript, Go, C, C++, C#, Python, Rust, Scala, JSDoc까지 11개입니다.
 <!-- Plugin description end -->
 
 ## 설치 방법
 
-- IDE 내장 플러그인 시스템 사용:
-  
-  <kbd>설정/환경설정</kbd> > <kbd>플러그인</kbd> > <kbd>마켓플레이스</kbd> > <kbd>"jsoninja" 검색</kbd> >
-  <kbd>설치</kbd>
-  
-- JetBrains 마켓플레이스 사용:
+JSON을 지원하는 IntelliJ Platform 빌드 243(2024.3) 이상의 JetBrains IDE가 필요합니다. [JetBrains Marketplace](https://plugins.jetbrains.com/plugin/26715-jsoninja)에서 사용 중인 IDE와 호환되는 버전을 확인하세요.
 
-  [JetBrains 마켓플레이스](https://plugins.jetbrains.com/plugin/26715)에서 IDE가 실행 중인 경우 <kbd>Install to ...</kbd> 버튼을 클릭하여 설치하세요.
+- **IDE에서 설치:** **설정 → 플러그인 → 마켓플레이스**에서 **JSONinja**를 검색하고 **설치**를 누르세요.
+- **웹에서 설치:** IDE를 실행한 상태에서 마켓플레이스 페이지의 설치 버튼을 누르세요.
+- **디스크에서 설치:** [JSONinja 버전 목록](https://plugins.jetbrains.com/plugin/26715-jsoninja/versions)에서 IDE와 호환되는 ZIP 파일을 받으세요. **설정 → 플러그인**의 톱니바퀴 메뉴에서 **디스크에서 플러그인 설치…**를 누르고 ZIP 파일을 선택하세요.
 
-  또는 JetBrains 마켓플레이스에서 [최신 릴리즈](https://plugins.jetbrains.com/plugin/MARKETPLACE_ID/versions)를 다운로드하고
-  <kbd>설정/환경설정</kbd> > <kbd>플러그인</kbd> > <kbd>⚙️</kbd> > <kbd>디스크에서 플러그인 설치...</kbd>를 통해 수동으로 설치하세요.
+## 쿼리 실행해 보기
 
----
-이 플러그인은 [IntelliJ Platform Plugin Template][template]을 기반으로 제작되었습니다.
+1. 프로젝트를 열고 **보기 → 도구 창 → JSONinja**를 선택하세요.
+2. 빈 탭에 `{"items":[{"name":"Alpha"},{"name":"Beta"}]}`를 붙여넣으세요.
+3. 쿼리 입력란 옆에서 **jq**를 선택하고 `.items | map(.name)`을 입력한 뒤 **Enter**를 누르세요. 탭에 이름만 담긴 JSON 배열 `["Alpha", "Beta"]`가 나타납니다.
+4. `.[0]`을 입력하고 **Shift+Enter**를 누르면 현재 배열에서 첫 번째 값인 `"Alpha"`를 찾습니다. **Enter**만 누르면 원본 JSON을 검색합니다.
+5. 쿼리 입력란에서 **Esc**를 누르면 원본 JSON으로 돌아갑니다. 쿼리 엔진은 다시 변경할 때까지 **jq**로 유지됩니다.
+
+## 편집기에서 실행하기
+
+- **경로 복사:** 도구 창의 텍스트 편집기나 IDE에서 연 JSON 파일에서 필드를 우클릭하세요. 선택한 쿼리 엔진에 맞는 경로를 복사할 수 있습니다.
+- **서식 변경과 비교:** IDE의 파일 편집기에서 우클릭 메뉴의 **JSONinja**를 여세요. 선택한 JSON을 대상으로 하며, 선택한 부분이 없으면 문서 전체를 사용합니다.
+- **타입 변환:** 도구 창의 도구 모음이나 파일 편집기의 우클릭 메뉴, IDE의 **도구** 메뉴에서 **타입 변환**을 선택하세요.
+
+## 개발에 참여하려면
+
+개발 환경 설정과 빌드 방법은 [개발 가이드](docs/DEVELOPMENT_GUIDE.md)에서, 코드 배치는 [프로젝트 구조](docs/PROJECT_STRUCTURE.md)에서 확인하세요.
+
+## JSONinja의 탄생
+
+IDE 업데이트 이후 사용하던 JSON 도구에 호환성 문제가 생겨 JSONinja를 만들기 시작했습니다. 이 플러그인은 [IntelliJ Platform Plugin Template][template]을 기반으로 제작했습니다.
 
 [template]: https://github.com/JetBrains/intellij-platform-plugin-template
-[docs:plugin-description]: https://plugins.jetbrains.com/docs/intellij/plugin-user-experience.html#plugin-description-and-presentation

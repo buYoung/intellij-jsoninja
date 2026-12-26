@@ -5,7 +5,7 @@ use tree_sitter::Node;
 use crate::diagnostics::Diagnostic;
 use crate::ir::{Declaration, DeclarationKind, EnumValue, Field, TypeParameter};
 use crate::language::SupportedLanguage;
-use crate::source::{has_token, named_children, named_children_of_kind, span, text, text_owned};
+use crate::source::{has_token, named_children, named_children_of_kind, span, text_owned};
 use crate::type_parser;
 
 use super::{extract_at_annotations, walk_nodes};
@@ -353,10 +353,7 @@ fn parse_fields(
             .filter(|child_node| child_node.kind() == "class_parameters")
         {
             for class_parameter_node in named_children_of_kind(class_parameters_node, "class_parameter") {
-                let parameter_text = text(class_parameter_node, source_bytes).trim_start();
-                if !parameter_text.starts_with("val ") && !parameter_text.starts_with("var ")
-                    && !parameter_text.contains(" val ") && !parameter_text.contains(" var ")
-                {
+                if !has_token(class_parameter_node, "val") && !has_token(class_parameter_node, "var") {
                     continue;
                 }
 
@@ -414,7 +411,7 @@ fn parse_fields(
                 .find(|child_node| child_node.kind() == "identifier")
                 .map(|child_node| text_owned(child_node, source_bytes))
                 .unwrap_or_default();
-            let type_node = named_children(property_declaration_node)
+            let type_node = named_children(variable_node)
                 .into_iter()
                 .find(|child_node| {
                     matches!(
@@ -477,4 +474,25 @@ fn parse_enum_values(
         });
     }
     enum_values
+}
+
+#[cfg(all(test, feature = "language-grammars"))]
+#[test]
+fn kotlin_properties_use_tokens_and_keep_nullable_projected_array_types() {
+    let analysis = crate::analyzer::analyze_source(
+        SupportedLanguage::Kotlin,
+        "class R(val\tx: IntArray, private var\txs: List<out String>?, ignored: String = \" val \") {\n\
+            val flags: BooleanArray = booleanArrayOf()\n\
+        }",
+    ).unwrap();
+    assert!(analysis.diagnostics.is_empty(), "{:?}", analysis.diagnostics);
+    let fields = serde_json::to_value(&analysis.declarations[0].fields).unwrap();
+    assert_eq!(fields.as_array().unwrap().len(), 3);
+    assert_eq!(fields[0]["name"], "x");
+    assert_eq!(fields[0]["type"]["element_type"]["primitive"], "integer");
+    assert_eq!(fields[1]["name"], "xs");
+    assert_eq!(fields[1]["type"]["kind"], "nullable");
+    assert_eq!(fields[1]["type"]["wrapped_type"]["element_type"]["primitive"], "string");
+    assert_eq!(fields[2]["name"], "flags");
+    assert_eq!(fields[2]["type"]["element_type"]["primitive"], "boolean");
 }

@@ -12,6 +12,7 @@ import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.asContextElement
 import com.intellij.openapi.application.readAction
+import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
@@ -26,7 +27,6 @@ import com.livteam.jsoninja.services.JsonDiffService
 import com.livteam.jsoninja.services.JsonFormatterService
 import com.livteam.jsoninja.services.JsoninjaCoroutineScopeService
 import com.livteam.jsoninja.settings.JsoninjaSettingsState
-import com.livteam.jsoninja.ui.dialog.LargeFileWarningDialog
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -36,7 +36,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
 
 /**
  * 자동 JSON 포맷팅을 제공하는 JSON diff viewer extension.
@@ -98,21 +97,29 @@ class JsonDiffExtension : DiffExtension() {
             return
         }
 
-        val formatterService = project.service<JsonFormatterService>()
-        val detectionCacheService = project.service<JsonDiffDetectionCacheService>()
-        val settings = JsoninjaSettingsState.getInstance(project)
-        val session = resolveSession(request, editors, settings)
-        val projectName = project.name
+        val session = resolveSession(request, editors, JsoninjaSettingsState.getInstance(project))
+        if (session.isClosed) return
         val isViewerDisposed = AtomicBoolean(false)
         Disposer.register(viewer) { isViewerDisposed.set(true) }
 
-        project.service<JsoninjaCoroutineScopeService>().launch {
+        // Managed sessions were confirmed and prepared before opening the host, including invalid/blank input.
+        if (session.isPreparedInput) {
+            installSessionAutoFormatter(project, session, editors, viewer, isViewerDisposed)
+            return
+        }
+        if (!project.service<JsonDiffService>().confirmLargeInput(session)) return
+        if (project.isDisposed || isViewerDisposed.get() || editors.any { it.isDisposed }) return
+
+        val formatterService = project.service<JsonFormatterService>()
+        val detectionCacheService = project.service<JsonDiffDetectionCacheService>()
+        val projectName = project.name
+        val detectionJob = project.service<JsoninjaCoroutineScopeService>().launch {
             if (project.isDisposed || isViewerDisposed.get()) return@launch
 
             val startTime = System.currentTimeMillis()
             val jsonContentResults = withContext(Dispatchers.Default) {
                 editors.map { editor ->
-                    isJsonContent(editor, formatterService, detectionCacheService, projectName, settings) to editor
+                    isJsonContent(editor, formatterService, detectionCacheService, projectName)
                 }
             }
             val detectionTime = System.currentTimeMillis() - startTime
@@ -124,39 +131,10 @@ class JsonDiffExtension : DiffExtension() {
                     LOG.debug("JSON detection completed in ${detectionTime}ms for project '$projectName'")
                 }
 
-                val isJsonDiff = jsonContentResults.all { it.first }
+                val isJsonDiff = jsonContentResults.all { it }
                 if (!isJsonDiff) {
                     LOG.debug("Not all editors contain JSON content, skipping JSON diff extension")
                     return@withContext
-                }
-
-                // 대용량 파일 확인 및 필요시 경고 표시 (warning이 활성된 경우에만)
-                if (settings.showLargeFileWarning) {
-                    val thresholdBytes = settings.largeFileThresholdMB * 1024 * 1024L
-                    val largeFileDetected = jsonContentResults.any { (_, editor) ->
-                        editor.document.textLength.toLong() >= thresholdBytes
-                    }
-
-                    if (largeFileDetected) {
-                        val largestFile = jsonContentResults.maxByOrNull { (_, editor) -> editor.document.textLength }
-                        val largestEditor = largestFile?.second
-                        val largestFileSize = largestEditor?.document?.textLength?.toLong() ?: 0L
-                        val fileName = largestEditor?.virtualFile?.name
-
-                        // 경고 dialog를 표시하고 사용자의 선택을 존중
-                        val shouldProceed = LargeFileWarningDialog.showWarningIfNeeded(
-                            project,
-                            largestFileSize,
-                            fileName
-                        )
-
-                        if (!shouldProceed) {
-                            LOG.debug("User cancelled large file JSON diff processing for '$fileName'")
-                            return@withContext
-                        }
-
-                        LOG.debug("User confirmed large file JSON diff processing for '$fileName' (${largestFileSize / (1024 * 1024)} MB)")
-                    }
                 }
 
                 // 양쪽 document를 한 쌍으로 따라가는 listener 설치
@@ -165,6 +143,7 @@ class JsonDiffExtension : DiffExtension() {
                 LOG.debug("JSON diff extension activated for project '$projectName' with ${editors.size} editors")
             }
         }
+        Disposer.register(viewer) { detectionJob.cancel() }
     }
 
     /**
@@ -181,8 +160,7 @@ class JsonDiffExtension : DiffExtension() {
         editor: Editor,
         formatterService: JsonFormatterService,
         detectionCacheService: JsonDiffDetectionCacheService,
-        projectName: String,
-        settings: JsoninjaSettingsState
+        projectName: String
     ): Boolean {
         val document = editor.document
         val state = detectionCacheService.getDocumentState(document)
@@ -246,17 +224,6 @@ class JsonDiffExtension : DiffExtension() {
                 return false
             }
 
-            // 2단계: 크기 확인 - warning이 활성된 경우에만
-            if (settings.showLargeFileWarning) {
-                val thresholdBytes = settings.largeFileThresholdMB * 1024 * 1024L
-                if (snapshot.textLength > thresholdBytes) {
-                    LOG.debug("File '$fileName' larger than threshold (${snapshot.textLength / (1024 * 1024)} MB vs ${settings.largeFileThresholdMB} MB), will show warning later")
-                    // 여기서 거절하지 말고 - 나중에 warning dialog이 처리하도록 함
-                    // 지금은 JSON 감지를 계속 진행
-                }
-            }
-
-            // 3단계: 휴리스틱 확인
             val textToValidate = snapshot.textToValidate
             if (!snapshot.startsWithJsonDelimiter || textToValidate == null) {
                 LOG.debug("File '$fileName' does not start with JSON delimiters")
@@ -264,7 +231,7 @@ class JsonDiffExtension : DiffExtension() {
                 return false
             }
 
-            // 4단계: JsonFormatterService를 통한 필수 검증
+            // JsonFormatterService를 통한 필수 검증
             val isValid = formatterService.isValidJson(textToValidate)
             state.detectionResult = if (isValid) {
                 JsonDiffDetectionCacheService.JsonDetectionResult.YES
@@ -337,27 +304,20 @@ class JsonDiffExtension : DiffExtension() {
         val pendingValidationSides = EnumSet.noneOf(Side::class.java)
         var debounceJob: Job? = null
         var formattingJob: Job? = null
-        val isHostActive = { !project.isDisposed && !isViewerDisposed.get() && editors.none { it.isDisposed } }
+        val isHostActive = { !project.isDisposed && !session.isClosed && !isViewerDisposed.get() && editors.none { it.isDisposed } }
 
         // EDT에서만 호출된다.
         fun launchFormatting() {
-            if (project.isDisposed || (pendingSides.isEmpty() && pendingValidationSides.isEmpty())) return
-            val changedSides = if (pendingSides.isEmpty()) {
-                EnumSet.noneOf(Side::class.java)
-            } else {
-                EnumSet.copyOf(pendingSides)
-            }
-            val validationSides = if (pendingValidationSides.isEmpty()) {
-                EnumSet.noneOf(Side::class.java)
-            } else {
-                EnumSet.copyOf(pendingValidationSides)
-            }
-            pendingSides.clear()
-            pendingValidationSides.clear()
-
+            if (!isHostActive() || (pendingSides.isEmpty() && pendingValidationSides.isEmpty())) return
+            val changedSides = EnumSet.copyOf(pendingSides)
+            val validationSides = EnumSet.copyOf(pendingValidationSides)
             formattingJob?.cancel()
             formattingJob = coroutineScope.launch {
-                diffService.formatAndValidateAutomatically(session, changedSides, validationSides, isHostActive)
+                diffService.formatAndValidateAutomatically(session, changedSides, validationSides, isHostActive) {
+                    // Both stamps must still match. An intervening edit cancels this job and retries the union.
+                    pendingSides.removeAll(changedSides)
+                    pendingValidationSides.removeAll(validationSides)
+                }
             }
         }
 
@@ -383,15 +343,21 @@ class JsonDiffExtension : DiffExtension() {
                         return
                     }
 
-                    // 실시간 JSON 유효성 표시기는 소규모 삭제/편집에도 항상 갱신한다.
+                    formattingJob?.cancel()
+                    session.onDocumentEdited(side)
                     pendingValidationSides.add(side)
+                    val undoManager = UndoManager.getInstance(project)
+                    if (undoManager.isUndoInProgress || undoManager.isRedoInProgress) {
+                        pendingSides.clear()
+                        scheduleFormatting()
+                        return
+                    }
 
                     // 소규모 공백 전용 편집 스킵 (immutable CharSequence 직접 확인)
-                    val editSize = abs(event.newLength - event.oldLength)
+                    val editSize = maxOf(event.newLength, event.oldLength)
                     val isSmallWhitespaceEdit = editSize <= Constants.SMALL_EDIT_THRESHOLD &&
-                        isAllWhitespace(event.newFragment)
+                        isAllWhitespace(event.oldFragment) && isAllWhitespace(event.newFragment)
                     if (!isSmallWhitespaceEdit) {
-                        // 대용량 파일은 viewer 생성 시점에서 warning dialog이 처리
                         pendingSides.add(side)
                     } else {
                         LOG.debug("Skipping small whitespace edit ($editSize chars) for '$fileName'")
@@ -412,8 +378,8 @@ class JsonDiffExtension : DiffExtension() {
             debounceJob?.cancel()
             debounceJob = null
             pendingSides.clear()
-            pendingValidationSides.clear()
             formattingJob?.cancel()
+            if (isHostActive() && pendingValidationSides.isNotEmpty()) scheduleFormatting()
         }
 
         // viewer가 dispose될 때 대기 작업 정리
@@ -427,8 +393,10 @@ class JsonDiffExtension : DiffExtension() {
         // content가 있으면 초기 포맷팅 및 양쪽 유효성 검사 수행 (document.text 복사 없이 immutableCharSequence 확인)
         pendingValidationSides.add(Side.LEFT)
         pendingValidationSides.add(Side.RIGHT)
-        if (findFirstNonWhitespaceIndex(session.leftDocument.immutableCharSequence) >= 0) pendingSides.add(Side.LEFT)
-        if (findFirstNonWhitespaceIndex(session.rightDocument.immutableCharSequence) >= 0) pendingSides.add(Side.RIGHT)
+        if (session.takeInitialFormatting()) {
+            if (findFirstNonWhitespaceIndex(session.leftDocument.immutableCharSequence) >= 0) pendingSides.add(Side.LEFT)
+            if (findFirstNonWhitespaceIndex(session.rightDocument.immutableCharSequence) >= 0) pendingSides.add(Side.RIGHT)
+        }
         launchFormatting()
     }
 

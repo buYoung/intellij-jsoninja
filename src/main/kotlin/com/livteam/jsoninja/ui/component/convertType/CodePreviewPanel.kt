@@ -76,7 +76,6 @@ class CodePreviewPanel(
         isVisible = false
     }
     private val successPanel = JBPanel<JBPanel<*>>(BorderLayout())
-    private var currentCard: String = EMPTY_CARD
     private var viewerField: EditorTextField? = null
     private var currentFileExtension: String = "txt"
     private var onCopyRequested: (() -> Unit)? = null
@@ -106,9 +105,7 @@ class CodePreviewPanel(
     fun setLoading() {
         clearWarnings()
         copyButton.isEnabled = false
-        if (currentCard == EMPTY_CARD) {
-            showCard(LOADING_CARD)
-        }
+        showCard(LOADING_CARD)
     }
 
     fun setError(message: String) {
@@ -136,13 +133,12 @@ class CodePreviewPanel(
         copyButton.isEnabled = text.isNotBlank()
     }
 
-    fun clearWarnings() {
+    private fun clearWarnings() {
         warningsText.text = ""
         warningsPanel.isVisible = false
     }
 
     private fun showCard(cardName: String) {
-        currentCard = cardName
         if (cardName == LOADING_CARD) {
             cardLoadingIcon.resume()
         } else {

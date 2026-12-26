@@ -1,10 +1,13 @@
 package com.livteam.jsoninja.ui.onboarding
 
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.popup.Balloon
 import com.intellij.ui.GotItTooltip
 import com.livteam.jsoninja.LocalizationBundle
-import com.intellij.openapi.project.Project
+import com.livteam.jsoninja.model.JsonQueryType
+import com.livteam.jsoninja.settings.JsoninjaSettingsListener
+import com.livteam.jsoninja.settings.JsoninjaSettingsState
 import javax.swing.JComponent
 import javax.swing.Timer
 
@@ -15,14 +18,15 @@ class OnboardingTutorialDialogPresenter(
     private val onCancelRequested: () -> Unit
 ) : Disposable {
 
-    private data class TutorialStep(
+    internal data class TutorialStep(
         val stepNumber: Int,
         val titleKey: String,
         val bodyKey: String,
         val anchorTargetName: String? = null
     )
 
-    private val steps = listOf(
+    private var queryType = JsonQueryType.fromString(JsoninjaSettingsState.getInstance(project).jsonQueryType)
+    private val steps = mutableListOf(
         TutorialStep(
             1,
             "onboarding.tutorial.step1.title",
@@ -59,12 +63,7 @@ class OnboardingTutorialDialogPresenter(
             "onboarding.tutorial.step8.body",
             OnboardingTutorialTargetIds.ACTION_DIFF
         ),
-        TutorialStep(
-            7,
-            "onboarding.tutorial.step9.title",
-            "onboarding.tutorial.step9.body",
-            OnboardingTutorialTargetIds.QUERY_FIELD
-        )
+        queryStep(queryType)
     )
 
     private val view = OnboardingTutorialDialogView(
@@ -91,6 +90,19 @@ class OnboardingTutorialDialogPresenter(
     )
     private var disposed = false
 
+    init {
+        project.messageBus.connect(tooltipParent).subscribe(JsoninjaSettingsListener.TOPIC, object : JsoninjaSettingsListener {
+            override fun onSettingsChanged(settings: JsoninjaSettingsState) {
+                if (disposed || project.isDisposed) return
+                val selected = JsonQueryType.fromString(settings.jsonQueryType)
+                if (selected == queryType) return
+                queryType = selected
+                steps[steps.lastIndex] = queryStep(selected)
+                if (currentStepIndex == steps.lastIndex) refreshStep()
+            }
+        })
+    }
+
     fun createCenterPanel(): JComponent {
         return view.createCenterPanel()
     }
@@ -105,7 +117,7 @@ class OnboardingTutorialDialogPresenter(
 
     fun refreshStep(showTooltip: Boolean = true) {
         val step = steps.getOrNull(currentStepIndex) ?: return
-        val supplement = OnboardingTutorialStepSupplementProvider.get(step.stepNumber)
+        val supplement = OnboardingTutorialStepSupplementProvider.get(step.stepNumber, queryType)
         val stepChanged = lastRenderedStepIndex != currentStepIndex
         lastRenderedStepIndex = currentStepIndex
         if (stepChanged) {
@@ -267,6 +279,15 @@ class OnboardingTutorialDialogPresenter(
     }
 
     companion object {
+        internal fun queryStep(type: JsonQueryType): TutorialStep {
+            val engine = when (type) {
+                JsonQueryType.JAYWAY_JSONPATH -> "jsonpath"
+                JsonQueryType.JMESPATH -> "jmespath"
+                JsonQueryType.JACKSON_JQ -> "jq"
+            }
+            return TutorialStep(7, "query.engine.$engine", "queryPlaceholder.$engine", OnboardingTutorialTargetIds.QUERY_FIELD)
+        }
+
         private const val MAX_TOOLTIP_RETRY = 10
         private const val TOOLTIP_RETRY_DELAY_MS = 150
         private const val STEP8_STEP_NUMBER = 6

@@ -124,6 +124,8 @@
             <action id="com.livteam.jsoninja.action.OpenSettingsAction"
                     class="com.livteam.jsoninja.actions.OpenSettingsAction"
                     icon="AllIcons.General.Settings"/>
+            <action id="com.livteam.jsoninja.action.StartTutorialAction"
+                    class="com.livteam.jsoninja.actions.StartTutorialAction"/>
         </group>
         <action id="com.livteam.jsoninja.action.CopyJsonQueryAction"
                 class="com.livteam.jsoninja.actions.CopyJsonQueryAction"
@@ -133,7 +135,8 @@
                 class="com.livteam.jsoninja.actions.CopyJsonArrayQueryAction"/>
 
         <action id="com.livteam.jsoninja.action.TypeConversionAction.Menu"
-                class="com.livteam.jsoninja.actions.TypeConversionAction">
+                class="com.livteam.jsoninja.actions.TypeConversionAction"
+                use-shortcut-of="com.livteam.jsoninja.action.TypeConversionAction">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
         </action>
@@ -141,6 +144,7 @@
         <group id="com.livteam.jsoninja.action.group.EditorPopup" popup="false">
             <reference ref="com.livteam.jsoninja.action.CopyJsonQueryAction"/>
             <reference ref="com.livteam.jsoninja.action.CopyJsonArrayQueryAction"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
         </group>
 
         <!-- JSONinja Editor Context Menu Actions -->

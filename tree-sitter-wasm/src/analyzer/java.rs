@@ -5,7 +5,7 @@ use tree_sitter::Node;
 use crate::diagnostics::Diagnostic;
 use crate::ir::{Declaration, DeclarationKind, EnumValue, Field, TypeParameter};
 use crate::language::SupportedLanguage;
-use crate::source::{first_named_child_of_kind, named_children, named_children_of_kind, span, text_owned};
+use crate::source::{first_named_child_of_kind, has_token, named_children, named_children_of_kind, span, text_owned};
 use crate::type_parser;
 
 use super::{extract_at_annotations, walk_nodes};
@@ -221,6 +221,11 @@ fn parse_body_fields(
 
     let mut fields = Vec::new();
     for field_declaration_node in named_children_of_kind(body_node, "field_declaration") {
+        if first_named_child_of_kind(field_declaration_node, "modifiers")
+            .is_some_and(|modifiers| has_token(modifiers, "static"))
+        {
+            continue;
+        }
         let type_node = field_declaration_node.child_by_field_name("type");
         let resolved_type_reference = type_node
             .map(|child_node| {
@@ -247,7 +252,7 @@ fn parse_body_fields(
                 optional: false,
                 span: span(variable_declarator_node),
                 annotations: annotations.clone(),
-                type_reference: resolved_type_reference.clone(),
+                type_reference: resolved_type_reference.clone().with_java_dimensions(variable_declarator_node),
             });
         }
     }
@@ -292,7 +297,7 @@ fn parse_record_fields(
                 optional: false,
                 span: span(formal_parameter_node),
                 annotations: extract_at_annotations(formal_parameter_node, source_bytes),
-                type_reference,
+                type_reference: type_reference.with_java_dimensions(formal_parameter_node),
             }
         })
         .collect()
@@ -362,4 +367,33 @@ fn normalize_container_alias(declaration: Declaration) -> Declaration {
         aliased_type: Some(aliased_type_reference),
         ..declaration
     }
+}
+
+#[cfg(all(test, feature = "language-grammars"))]
+#[test]
+fn java_instance_fields_combine_type_and_declarator_dimensions() {
+    use crate::ir::{PrimitiveKind, TypeReference};
+
+    let analysis = crate::analyzer::analyze_source(
+        SupportedLanguage::Java,
+        r#"class R {
+            public static final int COUNT = 1;
+            int a, b[];
+            int[][] c, d[];
+            @Label("static") private int e;
+        }"#,
+    ).unwrap();
+    assert!(analysis.diagnostics.is_empty(), "{:?}", analysis.diagnostics);
+    let fields = &analysis.declarations[0].fields;
+    let shapes = fields.iter().map(|field| {
+        let mut depth = 0;
+        let mut ty = &field.type_reference;
+        while let TypeReference::List { element_type, .. } = ty {
+            depth += 1;
+            ty = element_type;
+        }
+        assert!(matches!(ty, TypeReference::Primitive { primitive: PrimitiveKind::Integer, .. }));
+        (field.name.as_str(), depth)
+    }).collect::<Vec<_>>();
+    assert_eq!(shapes, [("a", 0), ("b", 1), ("c", 2), ("d", 3), ("e", 0)]);
 }

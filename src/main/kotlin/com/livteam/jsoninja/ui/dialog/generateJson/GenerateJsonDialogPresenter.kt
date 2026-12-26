@@ -24,8 +24,7 @@ class GenerateJsonDialogPresenter(
     )
     private val schemaTabPresenter = GenerateSchemaJsonTabPresenter(
         project = project,
-        initialConfig = sessionService.lastSchemaConfig,
-        initialSchemaUrlText = sessionService.lastSchemaUrlText,
+        initialDraft = sessionService.lastSchemaDraft,
     )
     private var isInitializing = true
     private val view = GenerateJsonDialogView(
@@ -50,7 +49,7 @@ class GenerateJsonDialogPresenter(
     }
 
     fun dispose() {
-        persistSessionState()
+        sessionService.rememberSession(view.getGenerationMode(), schemaTabPresenter.getDraft())
         randomTabPresenter.dispose()
         schemaTabPresenter.dispose()
     }
@@ -76,19 +75,10 @@ class GenerateJsonDialogPresenter(
     }
 
     fun getConfig(): JsonGenerationConfig {
-        persistSessionState()
         return when (view.getGenerationMode()) {
             JsonGenerationMode.RANDOM -> randomTabPresenter.getConfig()
             JsonGenerationMode.SCHEMA -> schemaTabPresenter.getConfig()
         }
-    }
-
-    private fun persistSessionState() {
-        sessionService.rememberGenerationMode(view.getGenerationMode())
-        sessionService.rememberSchemaState(
-            config = schemaTabPresenter.getCurrentSessionConfig(),
-            schemaUrlText = schemaTabPresenter.getCurrentSchemaUrlText(),
-        )
     }
 
     private fun onOptionsChanged() {
@@ -99,7 +89,6 @@ class GenerateJsonDialogPresenter(
     private fun onGenerationModeChanged() {
         if (isInitializing) return
         val mode = view.getGenerationMode()
-        sessionService.rememberGenerationMode(mode)
         schemaTabPresenter.setActive(mode == JsonGenerationMode.SCHEMA)
         onOptionsChanged()
         val target = getPreferredFocusedComponent()

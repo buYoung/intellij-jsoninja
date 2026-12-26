@@ -6,6 +6,8 @@ import com.livteam.jsoninja.services.typeConversion.*
 import com.livteam.jsoninja.services.typeConversion.languages.TypeLanguageRenderer
 
 internal class TypescriptTypeRenderer : TypeLanguageRenderer {
+    private val fieldIdentifier = Regex("[A-Za-z_$][A-Za-z0-9_$]*")
+
     override fun formatWarning(message: String): String = "// Warning: $message"
 
 
@@ -58,6 +60,6 @@ internal class TypescriptTypeRenderer : TypeLanguageRenderer {
     }
 
     private fun renderTypescriptFieldName(sourceName: String): String =
-        if (sourceName.matches(Regex("[A-Za-z_$][A-Za-z0-9_$]*"))) sourceName
+        if (sourceName.matches(fieldIdentifier)) sourceName
         else JsonToTypeLiteralSupport.quote(sourceName, SupportedLanguage.TYPESCRIPT)
 }

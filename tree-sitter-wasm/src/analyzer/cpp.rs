@@ -103,7 +103,7 @@ fn parse_record(node: Node<'_>, name: String, source: &[u8], diagnostics: &mut V
             let field_name = declarator_name(d, source);
             if field_name.is_empty() { continue; }
             let base = parse(ty, source, &BTreeSet::new(), diagnostics, Some(&name));
-            let reference = if named_children(member).iter().any(|n| n.kind() == "bitfield_clause") {
+            let reference = if super::c::is_bitfield(d) {
                 crate::type_parser::unknown_type_with_message("cpp.bitfield.unsupported", "Bit-field width is not represented in JSON.".into(), member, source, diagnostics, Some(&name))
             } else { apply_declarator(d, base, source, diagnostics, Some(&name)) };
             let optional = member.prev_named_sibling().is_some_and(|n| n.kind() == "comment" && text(n, source).trim() == "// JSONinja optional v1");

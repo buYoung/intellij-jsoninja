@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import xml.etree.ElementTree as ET
 import zipfile
@@ -61,10 +62,20 @@ DISALLOWED_VERIFIER_REPORTS = (
 )
 
 
-def current_verifier_reports(directory, version):
+def current_verifier_reports(directory, version, targets):
+    # Requested IDE versions (e.g. IC-2024.3) and verifier build numbers differ.
+    if not targets or len(set(targets)) != len(targets) or set(targets) != {p.name for p in directory.iterdir()}:
+        raise ValueError("Verifier target list does not match the build matrix")
     reports = {}
     verdicts = {}
-    for verdict in sorted(directory.glob(f"*/plugins/com.livteam.jsoninja/{version}/verification-verdict.txt")):
+    builds = {}
+    for target in targets:
+        if not re.fullmatch(r"[A-Z]+-[0-9][0-9A-Za-z.\-]*", target):
+            raise ValueError(f"Invalid verification target: {target}")
+        matches = list((directory / target).glob("*/plugins/com.livteam.jsoninja/*/verification-verdict.txt"))
+        if len(matches) != 1 or matches[0].parent.name != version:
+            raise ValueError(f"Expected one verdict for {target} and plugin {version}")
+        verdict = matches[0]
         result = verdict.read_text().strip()
         lowered = result.lower()
         disallowed_files = [name for name in DISALLOWED_VERIFIER_REPORTS if (verdict.parent / name).is_file()]
@@ -76,14 +87,15 @@ def current_verifier_reports(directory, version):
             details = f" ({', '.join(disallowed_files)})" if disallowed_files else ""
             raise ValueError(f"Plugin verification failed: {result}{details}")
         ide_directory = verdict.parents[3]
+        if ide_directory.name in verdicts or not ide_directory.name.startswith(target.split("-")[0] + "-"):
+            raise ValueError(f"Unexpected or duplicate IDE build for {target}: {ide_directory.name}")
+        builds[target] = ide_directory.name
         verdicts[ide_directory.name] = result
         files = [p for p in verdict.parent.rglob("*") if p.is_file()]
         if (ide_directory / "report.html").is_file():
             files.append(ide_directory / "report.html")
         reports.update({str(p.relative_to(directory)): digest(p.read_bytes()) for p in sorted(files)})
-    if not verdicts:
-        raise ValueError("Missing verifier verdicts for the packaged plugin version")
-    return reports, verdicts
+    return reports, verdicts, builds
 
 
 def check_bundle(bundle, commit, tag):
@@ -105,8 +117,8 @@ def check_bundle(bundle, commit, tag):
     reports = report_hashes(bundle / "verifier-reports")
     if not reports or reports != metadata["verifier_reports"]:
         raise ValueError("Verifier report SHA-256 mismatch or missing reports")
-    _, verdicts = current_verifier_reports(bundle / "verifier-reports", version)
-    if verdicts != metadata["verified_ides"]:
+    _, verdicts, builds = current_verifier_reports(bundle / "verifier-reports", version, metadata["verifier_targets"])
+    if verdicts != metadata["verified_ides"] or builds != metadata["verifier_targets"]:
         raise ValueError("Verified IDE builds do not match the provenance record")
     if digest((bundle / "toolchains.txt").read_bytes()) != metadata["toolchains_sha256"]:
         raise ValueError("Toolchain record SHA-256 mismatch")
@@ -117,6 +129,8 @@ def create_bundle(args):
     wasm_hash, version = plugin_contents(args.archive)
     if args.prior_bundle:
         metadata = check_bundle(args.prior_bundle, args.commit, args.tag)
+        if not args.signed and digest(args.archive.read_bytes()) != metadata["archive_sha256"]:
+            raise ValueError("Unsigned archive differs from the original verified bytes")
         tested_hash = metadata["tested_wasm_sha256"]
         toolchains = (args.prior_bundle / "toolchains.txt").read_bytes()
         if args.toolchains:
@@ -141,7 +155,10 @@ def create_bundle(args):
         raise ValueError("Selected archive does not contain the tested WASM")
     if args.tag and args.tag != "v" + version:
         raise ValueError("Tag does not match the packaged version")
-    reports, verdicts = current_verifier_reports(args.verifier_reports, version)
+    targets = args.verifier_ides.read_text().splitlines()
+    reports, verdicts, builds = current_verifier_reports(args.verifier_reports, version, targets)
+    if args.prior_bundle and builds != metadata["verifier_targets"]:
+        raise ValueError("Final archive was not verified against the original IDE builds")
     args.output.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(args.archive, args.output / ARCHIVE_NAME)
     (args.output / "toolchains.txt").write_bytes(toolchains)
@@ -153,12 +170,14 @@ def create_bundle(args):
         "version": version,
         "archive_name": ARCHIVE_NAME,
         "producer_archive_name": args.archive.name,
+        "signed": args.signed,
         "archive_sha256": digest(args.archive.read_bytes()),
         "wasm_sha256": wasm_hash,
         "tested_wasm_sha256": tested_hash,
         "toolchains_sha256": digest(toolchains),
         "verifier_result": "passed",
         "verified_ides": verdicts,
+        "verifier_targets": builds,
         "verifier_reports": reports,
     })
     (args.output / "provenance.json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -179,6 +198,8 @@ def main():
             command.add_argument("--archive", type=Path, required=True)
             command.add_argument("--output", type=Path, required=True)
             command.add_argument("--verifier-reports", type=Path, required=True)
+            command.add_argument("--verifier-ides", type=Path, required=True)
+            command.add_argument("--signed", action="store_true")
             command.add_argument("--prior-bundle", type=Path)
             command.add_argument("--tested-plugin-dir", type=Path)
             command.add_argument("--wasm", type=Path)

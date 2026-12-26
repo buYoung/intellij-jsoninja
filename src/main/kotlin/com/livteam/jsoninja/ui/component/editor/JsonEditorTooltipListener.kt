@@ -3,6 +3,7 @@ package com.livteam.jsoninja.ui.component.editor
 import com.intellij.codeInsight.hint.HintManager
 import com.intellij.codeInsight.hint.HintManagerImpl
 import com.intellij.codeInsight.hint.HintUtil
+import com.intellij.json.psi.JsonFile
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.application.ModalityState
@@ -12,16 +13,20 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.event.EditorMouseEvent
 import com.intellij.openapi.editor.event.EditorMouseMotionListener
 import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
-import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.ui.LightweightHint
+import com.intellij.util.ui.UIUtil
 import com.livteam.jsoninja.model.JsonQueryType
 import com.livteam.jsoninja.services.JsoninjaCoroutineScopeService
 import com.livteam.jsoninja.settings.JsoninjaSettingsState
 import com.livteam.jsoninja.utils.JsonPathHelper
+import java.awt.KeyEventDispatcher
+import java.awt.KeyboardFocusManager
+import java.awt.event.KeyEvent
 import java.lang.ref.WeakReference
 import javax.swing.JComponent
 import javax.swing.SwingUtilities
@@ -35,7 +40,6 @@ class JsonEditorTooltipListener(
 
     companion object {
         private const val HINT_DELAY_MS = 200
-        private const val PLACEHOLDER_OPEN = "{{"
     }
 
     private val settings: JsoninjaSettingsState
@@ -46,42 +50,35 @@ class JsonEditorTooltipListener(
     private var activeHint: LightweightHint? = null
     private var lastTooltipEditor: WeakReference<EditorEx>? = null
 
+    private val modifierRelease = KeyEventDispatcher { event ->
+        if (event.id == KeyEvent.KEY_RELEASED &&
+            (event.keyCode == KeyEvent.VK_CONTROL || event.keyCode == KeyEvent.VK_META)
+        ) cancelPending()
+        false
+    }
+
     init {
-        Disposer.register(parentDisposable) {
-            cancelPending()
-            lastTooltipEditor = null
-        }
+        Disposer.register(parentDisposable) { cancelPending() }
     }
 
     override fun mouseMoved(e: EditorMouseEvent) {
         if (project.isDisposed || e.editor.isDisposed || e.editor.project != project) return
 
-        val event = e.mouseEvent
-        val isModifierDown = if (SystemInfo.isMac) event.isMetaDown else event.isControlDown
-        if (!isModifierDown) {
-            if (pendingTooltip == null && activeHint == null && lastTooltipEditor == null) {
-                return
-            }
-            val editorEx = e.editor as? EditorEx ?: return
-            if (!SwingUtilities.isDescendingFrom(editorEx.component, editorContainer)) {
-                return
-            }
+        if (!UIUtil.isControlKeyDown(e.mouseEvent)) {
             cancelPending()
-            if (editorEx.contentComponent.toolTipText != null) {
-                editorEx.contentComponent.toolTipText = null
-            }
-            lastTooltipEditor = null
             return
         }
 
         val editorEx = e.editor as? EditorEx ?: return
         if (!SwingUtilities.isDescendingFrom(editorEx.component, editorContainer)) {
+            cancelPending()
             return
         }
 
         val document = editorEx.document
         val offset = e.offset
-        if (offset < 0 || offset > document.textLength) {
+        if (offset !in 0 until document.textLength) {
+            cancelPending()
             return
         }
         val expectedModificationStamp = document.modificationStamp
@@ -97,35 +94,22 @@ class JsonEditorTooltipListener(
 
         val pending = PendingTooltip(offset, expectedModificationStamp)
         pendingTooltip = pending
+        // A modifier may be released without a subsequent mouse event or editor focus.
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(modifierRelease)
 
         tooltipJob = project.service<JsoninjaCoroutineScopeService>().launch {
             delay(HINT_DELAY_MS.toLong())
-            if (pendingTooltip != pending) return@launch
+            if (pendingTooltip !== pending) return@launch
 
             val result = try {
                 readAction {
                     if (project.isDisposed || editorEx.isDisposed) return@readAction null
                     if (document.modificationStamp != expectedModificationStamp) return@readAction null
-                    val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(document) ?: return@readAction null
-                    val element = psiFile.findElementAt(offset)
+                    val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(document) as? JsonFile
+                        ?: return@readAction null
                     val queryType = JsonQueryType.fromString(settings.jsonQueryType)
-
-                    val templateResult = if (document.immutableCharSequence.indexOf(PLACEHOLDER_OPEN) >= 0) {
-                        JsonPathHelper.getPathFromTemplateText(
-                            documentText = document.text,
-                            offset = offset,
-                            project = project,
-                            queryType = queryType
-                        )
-                    } else {
-                        null
-                    }
-
-                    val resolvedPath = templateResult?.path ?: if (element != null) {
-                        JsonPathHelper.getPath(element, queryType)
-                    } else null
-
-                    if (resolvedPath == null) return@readAction null
+                    val path = JsonPathHelper.getPathAtOffset(psiFile, document, offset, queryType)
+                        ?: return@readAction null
 
                     val label = when (queryType) {
                         JsonQueryType.JMESPATH -> "JMESPath"
@@ -134,20 +118,22 @@ class JsonEditorTooltipListener(
                     }
 
                     TooltipResult(
-                        text = "<html>$label: <b>${StringUtil.escapeXmlEntities(resolvedPath)}</b></html>",
-                        isTemplatePlaceholder = templateResult?.isInsidePlaceholder == true
+                        text = "<html>$label: <b>${StringUtil.escapeXmlEntities(path.path)}</b></html>",
+                        isTemplatePlaceholder = path.isInsidePlaceholder
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Throwable) {
+            } catch (e: ProcessCanceledException) {
+                throw e
+            } catch (_: Exception) {
                 null
             }
 
             if (project.isDisposed || editorEx.isDisposed) return@launch
 
             withContext(Dispatchers.EDT + ModalityState.any().asContextElement()) {
-                if (pendingTooltip != pending ||
+                if (pendingTooltip !== pending ||
                     project.isDisposed ||
                     editorEx.isDisposed ||
                     document.modificationStamp != expectedModificationStamp
@@ -191,7 +177,11 @@ class JsonEditorTooltipListener(
     }
 
     private fun cancelPending() {
+        if (pendingTooltip == null) return
         pendingTooltip = null
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(modifierRelease)
+        lastTooltipEditor?.get()?.takeUnless { it.isDisposed }?.contentComponent?.toolTipText = null
+        lastTooltipEditor = null
         tooltipJob?.cancel()
         tooltipJob = null
         activeHint?.hide()

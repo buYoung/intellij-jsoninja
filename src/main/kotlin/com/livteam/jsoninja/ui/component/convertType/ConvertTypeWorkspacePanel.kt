@@ -109,11 +109,6 @@ class ConvertTypeWorkspacePanel(
         previewPanel.setLoading()
     }
 
-    fun stopLoadingIndicator() {
-        setLoadingIndicatorVisible(false)
-        setCopyEnabled(false)
-    }
-
     fun showErrorPreview(message: String) {
         setLoadingIndicatorVisible(false)
         setCopyEnabled(false)
@@ -125,8 +120,6 @@ class ConvertTypeWorkspacePanel(
         previewPanel.setSuccess(text, fileExtension, warnings)
         setCopyEnabled(text.isNotBlank())
     }
-
-    fun clearPreviewWarnings() = previewPanel.clearWarnings()
 
     override fun dispose() {
         previewLoadingIcon.suspend()
@@ -171,7 +164,7 @@ class ConvertTypeWorkspacePanel(
         val scrollPane = JBScrollPane(
             form,
             ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
-            ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER,
+            ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED,
         ).apply {
             border = JBUI.Borders.empty()
             viewportBorder = JBUI.Borders.empty()
@@ -179,7 +172,11 @@ class ConvertTypeWorkspacePanel(
         return object : JBPanel<JBPanel<*>>(BorderLayout(0, JBUI.scale(16))) {
             override fun getPreferredSize(): Dimension {
                 val size = super.getPreferredSize()
-                return Dimension(maxOf(JBUI.scale(280), size.width), size.height)
+                val workspace = this@ConvertTypeWorkspacePanel
+                val preferred = maxOf(JBUI.scale(280), size.width)
+                if (workspace.width == 0) return Dimension(preferred, size.height)
+                val available = workspace.width - workspace.insets.left - workspace.insets.right - editorSplitter.minimumSize.width
+                return Dimension(minOf(preferred, maxOf(minimumSize.width, available)), size.height)
             }
         }.apply {
             border = JBUI.Borders.compound(

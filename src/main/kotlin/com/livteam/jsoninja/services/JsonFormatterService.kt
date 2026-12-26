@@ -137,7 +137,7 @@ class JsonFormatterService(private val project: Project) {
         if (unescapedJson == json) {
             return json
         }
-        return tryFormatJson(unescapedJson, formatState, sortOverride) ?: json
+        return tryFormatJson(unescapedJson, formatState, sortOverride, originalJson = json) ?: json
     }
 
     /**
@@ -198,7 +198,8 @@ class JsonFormatterService(private val project: Project) {
     private fun tryFormatJson(
         json: String,
         formatState: JsonFormatState,
-        sortOverride: Boolean?
+        sortOverride: Boolean?,
+        originalJson: String = json
     ): String? {
         val replacementResult = TemplatePlaceholderSupport.extractAndReplaceValuePlaceholders(json)
         if (!replacementResult.isSuccessful) {
@@ -207,7 +208,7 @@ class JsonFormatterService(private val project: Project) {
         }
 
         return formatParsedJson(
-            originalJson = json,
+            originalJson = originalJson,
             replacementResult = replacementResult,
             formatState = formatState,
             sortOverride = sortOverride
@@ -234,7 +235,13 @@ class JsonFormatterService(private val project: Project) {
             }
 
             val formattedJson = if (usesSorting) {
-                formatSortedJson(jsonForParsing, formatState)
+                try {
+                    formatSortedJson(jsonForParsing, formatState)
+                } catch (e: JsonProcessingException) {
+                    // A tree would silently discard earlier values of a repeated key.
+                    if (objectMapperService.hasDuplicateKeys(jsonForParsing)) return originalJson
+                    throw e
+                }
             } else {
                 streamFormatJson(jsonForParsing, formatState)
             } ?: return null
@@ -351,6 +358,7 @@ class JsonFormatterService(private val project: Project) {
     }
 
     private fun formatSortedJson(jsonForParsing: String, formatState: JsonFormatState): String? {
+        // Sorting uses canonical tree numbers; only the streaming path retains token spelling (e.g. -0).
         val jsonNode = parseSingleNodeFast(jsonForParsing) ?: return null
         val estimatedCapacity = estimateFormattedCapacity(jsonForParsing.length, formatState)
         val writer = FastStringWriter(estimatedCapacity)
@@ -373,6 +381,7 @@ class JsonFormatterService(private val project: Project) {
 
     private fun parseSingleNode(mapper: ObjectMapper, jsonForParsing: String): JsonNode? {
         return mapper.factory.createParser(jsonForParsing).use { parser ->
+            parser.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             if (parser.nextToken() == null) return null
             val parsedNode = mapper.readTree<JsonNode>(parser) ?: return null
             if (parser.nextToken() != null) return null
@@ -618,17 +627,17 @@ class JsonFormatterService(private val project: Project) {
      * @return 이스케이프 처리된 JSON 문자열, 실패 시 원본 반환
      */
     fun escapeJson(json: String): String {
-        if (json.isBlank()) return json
+        if (json.isEmpty()) return json
 
         try {
-            if (isBeautifiedJson(json)) {
-                return escapeBeautifiedJson(json)
+            val quoted = standardMapper.writeValueAsString(json)
+            val escaped = quoted.substring(1, quoted.length - 1)
+            // A single-quoted value can remain valid JSON5, or an escaped newline can turn
+            // the entire input into a line comment. Distinguish these from untouched input.
+            if (escaped != json && (Json5InputNormalizer.isTriviaOnly(escaped) || isValidJson(escaped))) {
+                return "\\u" + escaped.first().code.toString(16).padStart(4, '0') + escaped.substring(1)
             }
-
-            // Use Jackson to properly escape the JSON string
-            val escaped = standardMapper.writeValueAsString(json)
-            // Remove the enclosing quotes that Jackson adds
-            return escaped.substring(1, escaped.length - 1)
+            return escaped
         } catch (cancellationException: CancellationException) {
             throw cancellationException
         } catch (processCanceledException: ProcessCanceledException) {
@@ -647,13 +656,11 @@ class JsonFormatterService(private val project: Project) {
      * @return 한 단계 언이스케이프 처리된 JSON 문자열, 실패 시 원본 반환
      */
     fun unescapeJson(json: String): String {
-        if (json.isBlank()) return json
+        if (!containsEscapeCharacters(json) || isValidJson(json)) return json
+        return decodeEscapeLayer(json)
+    }
 
-        // 이스케이프 문자가 포함되어 있는지 확인
-        if (!containsEscapeCharacters(json)) {
-            return json // 이스케이프 문자가 없으면 원본 반환
-        }
-
+    private fun decodeEscapeLayer(json: String): String {
         try {
             if (isBeautifiedJson(json)) {
                 return unescapeBeautifiedJson(json)
@@ -675,28 +682,6 @@ class JsonFormatterService(private val project: Project) {
             LOG.warn("JSON 언이스케이프 처리 실패: ${e.message}")
             return json
         }
-    }
-
-    /**
-     * 포맷팅(들여쓰기, 줄바꿈)이 유지된 JSON 문자열을 이스케이프 처리합니다.
-     * 이 최적화된 버전은 단일 패스 접근 방식을 사용합니다.
-     * 백슬래시와 큰따옴표만 이스케이프 처리하며, 줄바꿈 문자 및 기타 문자들은 그대로 유지합니다.
-     *
-     * @param beautifiedJson 이스케이프 처리할, 포맷팅된 JSON 문자열 (JSON 리터럴이 아닌 원시 문자열 형태).
-     * @return 다른 JSON 내부에 문자열 리터럴로 포함될 수 있도록 이스케이프 처리된 beautified JSON 문자열.
-     */
-    private fun escapeBeautifiedJson(beautifiedJson: String): String {
-        // Process line by line to preserve formatting
-        val result = StringBuilder(beautifiedJson.length + beautifiedJson.length / 10 + 16)
-        for (char in beautifiedJson) {
-            when (char) {
-                '\\' -> result.append("\\\\") // 백슬래시를 먼저 이스케이프
-                '"' -> result.append("\\\"")  // 큰따옴표를 이스케이프
-                // \n, \r 등 다른 문자들은 포맷팅 유지를 위해 그대로 추가
-                else -> result.append(char)
-            }
-        }
-        return result.toString()
     }
 
     /**
@@ -791,7 +776,8 @@ class JsonFormatterService(private val project: Project) {
     fun fullyUnescapeJson(json: String): String {
         var result = json
         while (!isValidJson(result)) {
-            val decoded = unescapeJson(result)
+            if (!containsEscapeCharacters(result) || Json5InputNormalizer.isTriviaOnly(result)) return json
+            val decoded = decodeEscapeLayer(result)
             if (decoded == result) return json
             result = decoded
         }
@@ -808,7 +794,7 @@ class JsonFormatterService(private val project: Project) {
         var index = text.indexOf('\\')
         while (index >= 0 && index + 1 < text.length) {
             when (text[index + 1]) {
-                '"', '\\', 'b', 'f', 'n', 'r', 't', 'u' -> return true
+                '"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u' -> return true
             }
             index = text.indexOf('\\', index + 1)
         }

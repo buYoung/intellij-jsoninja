@@ -12,6 +12,10 @@ class JsoninjaPanelView(private val project: Project) : SimpleToolWindowPanel(fa
         val JSONINJA_PANEL_DATA_KEY: DataKey<JsoninjaPanelView> = DataKey.create("com.livteam.jsoninja.panel")
     }
 
+    @Volatile
+    internal var isDisposed = false
+        private set
+
     private val tabsView = JsonTabsView(project, this)
 
     val presenter = JsoninjaPanelPresenter(project, this, tabsView)
@@ -35,6 +39,6 @@ class JsoninjaPanelView(private val project: Project) : SimpleToolWindowPanel(fa
     }
 
     override fun dispose() {
-        // JsonHelperTabbedPane와 하위 탭 Disposable 들의 부모 역할만 수행하므로 별도 작업 없음
+        isDisposed = true
     }
 }

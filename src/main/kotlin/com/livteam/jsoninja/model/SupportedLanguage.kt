@@ -47,8 +47,9 @@ enum class SupportedLanguage(
         wasmLanguageId = 2,
         defaultNamingConvention = NamingConvention.CAMEL_CASE,
         defaultAnnotationStyle = JsonToTypeAnnotationStyle.NONE,
-        availableNamingConventions = NamingConvention.entries,
+        availableNamingConventions = listOf(NamingConvention.CAMEL_CASE),
         availableAnnotationStyles = listOf(JsonToTypeAnnotationStyle.NONE),
+        usesOriginalJsonFieldNames = true,
     ),
     GO(
         displayNameKey = "language.go",

@@ -12,6 +12,7 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.livteam.jsoninja.model.JsonFormatState
 import com.livteam.jsoninja.model.SupportedLanguage
+import com.livteam.jsoninja.model.typeConversion.TypeAnalysisResult
 import com.livteam.jsoninja.model.typeConversion.TypeToJsonGenerationResult
 import com.livteam.jsoninja.services.JsonObjectMapperService
 import com.livteam.jsoninja.settings.JsoninjaSettingsState
@@ -53,6 +54,17 @@ class TypeToJsonGenerationService(
         require(options.outputCount in 1..100) { "Output count must be between 1 and 100." }
 
         val analysisResult = analyzerService.analyzeSource(sourceCode, language, checkCancellation)
+        return generateFromAnalysis(analysisResult, language, options, rootTypeName, checkCancellation)
+    }
+
+    internal fun generateFromAnalysis(
+        analysisResult: TypeAnalysisResult,
+        language: SupportedLanguage,
+        options: TypeToJsonGenerationOptions,
+        rootTypeName: String? = null,
+        checkCancellation: () -> Unit,
+    ): TypeToJsonGenerationResult {
+        require(options.outputCount in 1..100) { "Output count must be between 1 and 100." }
         if (analysisResult.declarations.isEmpty()) {
             val diagnosticMessage = analysisResult.diagnostics.firstOrNull()?.message
             throw IllegalStateException(diagnosticMessage ?: "No type declarations found.")
@@ -63,43 +75,36 @@ class TypeToJsonGenerationService(
         }
 
         checkCancellation()
-        if (options.propertyGenerationMode == SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL_COMMENTED) {
-            val text = documentBuilder.buildCommentedDocument(analysisResult.declarations, options, rootTypeName)
+        val settings = JsoninjaSettingsState.getInstance(project)
+        val scope = TypeToJsonGenerationScope(language, settings.indentSize.coerceIn(0, 32), settings.sortKeys, checkCancellation)
+        val text = if (options.propertyGenerationMode == SchemaPropertyGenerationMode.REQUIRED_AND_OPTIONAL_COMMENTED) {
+            documentBuilder.buildCommentedDocument(analysisResult.declarations, options, rootTypeName, scope)
+        } else {
+            val node = documentBuilder.buildDocument(analysisResult.declarations, options, rootTypeName, scope)
             checkCancellation()
-            return TypeToJsonGenerationResult(text, analysisResult.diagnostics.toList())
+            formatNodeDirectly(node, options.formatState, scope)
         }
-        val jsonNode = documentBuilder.buildDocument(
-            declarations = analysisResult.declarations,
-            options = options,
-            rootTypeName = rootTypeName,
-        )
-        checkCancellation()
-        val text = formatNodeDirectly(jsonNode, options.formatState)
         checkCancellation()
         return TypeToJsonGenerationResult(text, analysisResult.diagnostics.toList())
     }
 
-    private fun formatNodeDirectly(node: JsonNode, formatState: JsonFormatState): String {
-        val settings = JsoninjaSettingsState.getInstance(project)
-        val usesSorting = if (formatState == JsonFormatState.UGLIFY) {
-            false
-        } else {
-            formatState.usesSorting() || settings.sortKeys
-        }
-        val targetNode = if (usesSorting) sortObjectNodesRecursively(node) else node
-        return if (formatState.usesPrettyPrinting()) {
+    private fun formatNodeDirectly(node: JsonNode, formatState: JsonFormatState, scope: TypeToJsonGenerationScope): String {
+        val targetNode = if (scope.usesSorting(formatState)) sortObjectNodesRecursively(node, scope) else node
+        val writer = if (formatState.usesPrettyPrinting()) {
             val prettyPrinter = prettyPrinterCache.computeIfAbsent(
-                Pair(settings.indentSize, formatState.usesCompactArrays())
+                Pair(scope.indentSize, formatState.usesCompactArrays())
             ) { (indentSize, useCompactArrays) ->
                 DirectJsonPrettyPrinter(indentSize, useCompactArrays)
             }
-            objectMapper.writer(prettyPrinter).writeValueAsString(targetNode)
+            objectMapper.writer(prettyPrinter)
         } else {
-            objectMapper.writeValueAsString(targetNode)
+            objectMapper.writer()
         }
+        return scope.render { writer.writeValue(it, targetNode) }
     }
 
-    private fun sortObjectNodesRecursively(node: JsonNode): JsonNode {
+    private fun sortObjectNodesRecursively(node: JsonNode, scope: TypeToJsonGenerationScope): JsonNode {
+        scope.checkCancellation()
         return when (node) {
             is ObjectNode -> {
                 val sortedNode = objectMapper.nodeFactory.objectNode()
@@ -110,14 +115,14 @@ class TypeToJsonGenerationService(
                 }
                 entries.sortBy { it.key }
                 for (entry in entries) {
-                    sortedNode.set<JsonNode>(entry.key, sortObjectNodesRecursively(entry.value))
+                    sortedNode.set<JsonNode>(entry.key, sortObjectNodesRecursively(entry.value, scope))
                 }
                 sortedNode
             }
             is ArrayNode -> {
                 val sortedArray = objectMapper.nodeFactory.arrayNode(node.size())
                 for (element in node) {
-                    sortedArray.add(sortObjectNodesRecursively(element))
+                    sortedArray.add(sortObjectNodesRecursively(element, scope))
                 }
                 sortedArray
             }

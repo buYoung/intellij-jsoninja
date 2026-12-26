@@ -2,9 +2,10 @@ package com.livteam.jsoninja.services.schema
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ArrayNode
+import com.fasterxml.jackson.databind.node.JsonNodeFactory
 import com.fasterxml.jackson.databind.node.ObjectNode
-import com.networknt.schema.SpecificationVersion
 import com.livteam.jsoninja.LocalizationBundle
+import com.networknt.schema.SpecificationVersion
 
 /** Schema positions shared by reference, anchor and constraint traversal. Instance payloads stay opaque. */
 internal object JsonSchemaTraversal {
@@ -40,8 +41,23 @@ internal object JsonSchemaTraversal {
         transform: (JsonNode, List<String>) -> JsonNode
     ): JsonNode {
         if (schemaNode !is ObjectNode) return schemaNode.deepCopy()
-        val result = schemaNode.deepCopy()
+        // Schema nodes are read-only during generation. Copy only the containers we replace,
+        // not entire descendant trees (which may be shared by many references).
+        val factory = JsonNodeFactory.instance
+        val result = factory.objectNode().setAll<ObjectNode>(schemaNode)
+        // Definitions are reached only through references, never as instance constraints.
+        for (keyword in schemaNode.fieldNames()) {
+            if (keyword == "\$defs" || keyword == "definitions" || !supports(keyword, dialect)) result.remove(keyword)
+        }
         forEachChild(schemaNode, dialect) { child, path ->
+            if (!result.has(path[0])) return@forEachChild
+            if (path.size == 2 && result[path[0]] === schemaNode[path[0]]) {
+                val container = schemaNode[path[0]]
+                when (container) {
+                    is ObjectNode -> result.set<JsonNode>(path[0], factory.objectNode().setAll<ObjectNode>(container))
+                    is ArrayNode -> result.set<JsonNode>(path[0], factory.arrayNode().addAll(container))
+                }
+            }
             val replacement = transform(child, path)
             if (path.size == 1) result.set<JsonNode>(path[0], replacement) else {
                 when (val container = result.path(path[0])) {
@@ -76,11 +92,12 @@ internal object JsonSchemaTraversal {
     }
 
     private fun supports(keyword: String, dialect: SpecificationVersion): Boolean = when (keyword) {
-        "prefixItems" -> dialect == SpecificationVersion.DRAFT_2020_12
+        "prefixItems", "\$dynamicRef", "\$dynamicAnchor" -> dialect == SpecificationVersion.DRAFT_2020_12
         "additionalItems" -> dialect != SpecificationVersion.DRAFT_2020_12
-        "\$defs", "dependentSchemas", "unevaluatedItems", "unevaluatedProperties", "contentSchema" ->
+        "\$defs", "dependentSchemas", "dependentRequired", "minContains", "maxContains",
+        "unevaluatedItems", "unevaluatedProperties", "contentSchema" ->
             dialect == SpecificationVersion.DRAFT_2019_09 || dialect == SpecificationVersion.DRAFT_2020_12
-        "contains", "propertyNames" -> dialect != SpecificationVersion.DRAFT_4
+        "contains", "propertyNames", "const" -> dialect != SpecificationVersion.DRAFT_4
         "if", "then", "else" -> dialect != SpecificationVersion.DRAFT_4 && dialect != SpecificationVersion.DRAFT_6
         else -> true
     }

@@ -8,6 +8,7 @@ import com.livteam.jsoninja.model.typeConversion.TypeAnalysisSeverity
 import com.livteam.jsoninja.services.treesitter.TreeSitterWasmRuntime
 import com.livteam.jsoninja.services.treesitter.WasmMemoryBridge
 import com.livteam.jsoninja.ui.dialog.generateJson.model.SchemaPropertyGenerationMode
+import java.util.concurrent.CancellationException
 
 class TypeLanguageWasmIntegrationTest : BasePlatformTestCase() {
     private val mapper = ObjectMapper()
@@ -95,6 +96,22 @@ class TypeLanguageWasmIntegrationTest : BasePlatformTestCase() {
                 throw java.util.concurrent.CancellationException("cancelled test")
             }
         }
+    }
+
+    fun testCancelDuringAnalysisDiscardsOnlyTheInterruptedInstanceAndTheNextAnalysisSucceeds() {
+        val analyzer = project.getService(TypeDeclarationAnalyzerService::class.java)
+        val first = TreeSitterWasmRuntime.getOrCreate()
+        val source = (0 until 2000).joinToString("", "interface Root {", "}") { "field$it: string;" }
+        var checks = 0
+        assertThrows(CancellationException::class.java) {
+            analyzer.analyzeSource(source, SupportedLanguage.TYPESCRIPT) {
+                if (++checks == 12) throw CancellationException("cancel after entering the parser")
+            }
+        }
+        assertTrue(first.retired)
+        val recovered = analyzer.analyzeSource("interface Root { id: number; }", SupportedLanguage.TYPESCRIPT)
+        assertEquals("id", recovered.declarations.single().fields.single().name)
+        assertNotSame(first, TreeSitterWasmRuntime.getOrCreate())
     }
 
     fun testCEnumsUseNumericConstantsAndRejectUnevaluatedExpressions() {

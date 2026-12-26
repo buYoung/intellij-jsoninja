@@ -1,108 +1,154 @@
-# GitHub Actions Workflow created for handling the release process based on the draft release prepared with the Build workflow.
-# The tag Build workflow signs and verifies the archive; publication only requires PUBLISH_TOKEN.
-# See https://plugins.jetbrains.com/docs/intellij/plugin-signing.html for more information.
-
+# Build prepares the verified bundle. Publishing a draft (including a prerelease) triggers this once.
 name: Release
 on:
   release:
-    types: [prereleased, released]
+    types: [published]
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
 
 env:
   ORG_GRADLE_PROJECT_skipWasmBuild: 'true'
+  RELEASE_TAG: ${{ github.event.release.tag_name }}
 
 jobs:
-
-  # Prepare and publish the plugin to JetBrains Marketplace repository
-  release:
+  publish:
     name: Publish Plugin
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
-    env:
-      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      contents: read
+      actions: read
     steps:
-
-      # Check out the current repository
       - name: Fetch Sources
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Check release identity and Marketplace channel
+        shell: bash
+        env:
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          VERSION=$(sed -n 's/^pluginVersion=//p' gradle.properties)
+          test "$RELEASE_TAG" = "v$VERSION"
+          # Match intellijPlatform.publishing.channels in build.gradle.kts.
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-([0-9A-Za-z-]+)(\.[0-9A-Za-z-]+)*$ ]]; then
+            CHANNEL=${BASH_REMATCH[1]}
+            [[ "$PRERELEASE" == true && "${CHANNEL,,}" != default ]]
+          else
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$PRERELEASE" == false ]]
+            CHANNEL=default
+          fi
+          echo "Marketplace channel: $CHANNEL"
 
       - name: Download verified release bundle
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release download "$RELEASE_TAG" --pattern verified-plugin-bundle.zip --dir bundle-download
+          gh release download "$RELEASE_TAG" --pattern verified-plugin-bundle.zip --pattern verified-plugin.zip --dir bundle-download
           unzip -q bundle-download/verified-plugin-bundle.zip -d verified
-          python3 .github/scripts/plugin_artifact.py check --bundle verified --commit "$(git rev-parse HEAD)" --tag "$RELEASE_TAG"
+          cmp bundle-download/verified-plugin.zip verified/verified-plugin.zip
+          python3 .github/scripts/plugin_artifact.py check --bundle verified --commit "$GITHUB_SHA" --tag "$RELEASE_TAG"
 
-      # Set up Java environment for the next steps
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: zulu
-          java-version: 17
+          java-version: 21
 
-      # Setup Gradle
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6.3.0
+        uses: gradle/actions/setup-gradle@v6.5.0
 
-      # Set environment variables
-      - name: Export Properties
-        id: properties
+      - name: Verify release signature when configured
         shell: bash
-        run: |
-          python3 - <<'PYTHON'
-          import json, os, uuid
-          with open(os.environ['GITHUB_EVENT_PATH']) as source:
-              changelog = (json.load(source)['release'].get('body') or '').strip()
-          delimiter = str(uuid.uuid4())
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write(f'changelog<<{delimiter}\n{changelog}\n{delimiter}\n')
-          PYTHON
-
-      # Update the Unreleased section with the current release note
-      - name: Patch Changelog
-        if: ${{ steps.properties.outputs.changelog != '' }}
         env:
-          CHANGELOG: ${{ steps.properties.outputs.changelog }}
+          CERTIFICATE_CHAIN: ${{ secrets.CERTIFICATE_CHAIN }}
+          SIGNING_CONFIGURED: ${{ secrets.CERTIFICATE_CHAIN != '' || secrets.PRIVATE_KEY != '' || secrets.PRIVATE_KEY_PASSWORD != '' }}
         run: |
-          ./gradlew patchChangelog --release-note="$CHANGELOG"
+          jq -e --argjson configured "$SIGNING_CONFIGURED" '.signed == $configured' verified/provenance.json
+          if [[ "$SIGNING_CONFIGURED" == true ]]; then
+            : "${CERTIFICATE_CHAIN:?Missing signing certificate}"
+            ./gradlew verifyPluginSignature -PverifiedPluginArchive=verified/verified-plugin.zip --no-configuration-cache
+          fi
 
-      # Publish the plugin to JetBrains Marketplace
+      - name: Check earlier publication attempts
+        id: previous
+        if: github.run_attempt > 1
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          published=$(gh api --paginate "repos/{owner}/{repo}/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" |
+            jq -sr --argjson attempt "$GITHUB_RUN_ATTEMPT" '
+              [.[].jobs[] | select(.run_attempt < $attempt and .name == "Publish Plugin")] |
+              if length == 0 then error("Missing publication history")
+              else any(.[].steps[]; .name == "Publish Plugin" and .conclusion == "success") end')
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+
       - name: Publish Plugin
+        if: steps.previous.outputs.published != 'true'
         env:
           PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
         run: |
-          python3 .github/scripts/plugin_artifact.py check --bundle verified --commit "$(git rev-parse HEAD)" --tag "$RELEASE_TAG"
-          ./gradlew publishPlugin -PverifiedPluginArchive=verified/verified-plugin.zip --no-configuration-cache
+          : "${PUBLISH_TOKEN:?Missing Marketplace token}"
+          python3 .github/scripts/plugin_artifact.py check --bundle verified --commit "$GITHUB_SHA" --tag "$RELEASE_TAG"
+          ./gradlew publishPlugin -PverifiedPluginArchive=verified/verified-plugin.zip "-PpluginVersion=${RELEASE_TAG#v}" --no-configuration-cache
 
-      # Create a pull request
-      - name: Create Pull Request
-        if: ${{ steps.properties.outputs.changelog != '' }}
+  changelog:
+    name: Sync release changelog
+    needs: publish
+    if: github.event.release.body != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Fetch Sources
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6.5.0
+
+      - name: Patch Changelog and Create Pull Request
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CHANGELOG: ${{ steps.properties.outputs.changelog }}
+          CHANGELOG: ${{ github.event.release.body }}
         run: |
-          VERSION="$RELEASE_TAG"
-          BRANCH="changelog-update-$VERSION"
+          BRANCH="changelog-update-$RELEASE_TAG"
           LABEL="release changelog"
+          if [[ -z "${CHANGELOG//[[:space:]]/}" ]]; then exit 0; fi
+          count=$(gh pr list --head "$BRANCH" --state all --json number --jq 'length')
+          if [[ "$count" != 0 ]]; then exit 0; fi
 
-          git config user.email "action@github.com"
-          git config user.name "GitHub Action"
+          ./gradlew patchChangelog --release-note="$CHANGELOG"
+          if git diff --quiet -- CHANGELOG.md; then exit 0; fi
+          existing=$(git ls-remote --heads origin "refs/heads/$BRANCH")
+          if [[ -n "$existing" ]]; then
+            git fetch origin "refs/heads/$BRANCH"
+            git diff --exit-code FETCH_HEAD --
+          else
+            git config user.email "action@github.com"
+            git config user.name "GitHub Action"
+            git commit -m "Changelog update - $RELEASE_TAG" -- CHANGELOG.md
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
 
-          git checkout -b $BRANCH
-          git commit -am "Changelog update - $VERSION"
-          git push --set-upstream origin $BRANCH
-          
           gh label create "$LABEL" \
-            --description "Pull requests with release changelog update" \
-            --force \
-            || true
-
+            --description "Pull requests with release changelog update" --force
           cat > "$RUNNER_TEMP/changelog-pr.md" <<EOM
-          ## Changelog update for $VERSION
+          ## Changelog update for $RELEASE_TAG
 
           This pull request updates the CHANGELOG.md file with the following changes:
 
@@ -112,7 +158,7 @@ jobs:
           *This PR was automatically created by the release workflow.*
           EOM
           gh pr create \
-            --title "Changelog update - $VERSION" \
+            --title "Changelog update - $RELEASE_TAG" \
             --body-file "$RUNNER_TEMP/changelog-pr.md" \
             --label "$LABEL" \
             --head "$BRANCH"

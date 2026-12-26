@@ -10,9 +10,7 @@ import com.livteam.jsoninja.model.typeConversion.TypePrimitiveKind
 import com.livteam.jsoninja.model.typeConversion.TypeReference
 
 internal object GoJsonSupport {
-    fun exportedName(field: TypeField): String = JsonToTypeNamingSupport.toFieldName(
-        field.name, NamingConvention.PASCAL_CASE, SupportedLanguage.GO,
-    )
+    fun exportedName(field: TypeField): String = field.name.replaceFirstChar(Char::titlecase)
 
     fun requiresCodec(declaration: TypeDeclaration, options: JsonToTypeConversionOptions): Boolean {
         if (declaration.declarationKind == TypeDeclarationKind.TYPE_ALIAS) return false
@@ -67,7 +65,7 @@ internal object GoJsonSupport {
     }
 
     private fun nonEmptyCondition(type: TypeReference, access: String): String? = when (type) {
-        is TypeReference.Named -> null
+        is TypeReference.Named -> if (type.name == "int64") "$access != 0" else null
         is TypeReference.ListReference, is TypeReference.MapReference, is TypeReference.InlineObject -> "len($access) > 0"
         is TypeReference.Primitive -> when (type.primitiveKind) {
             TypePrimitiveKind.STRING -> "$access != \"\""
@@ -77,7 +75,8 @@ internal object GoJsonSupport {
         else -> "$access != nil"
     }
     fun jsonTag(sourceName: String, isOptional: Boolean): String {
-        val value = sourceName + if (isOptional) ",omitempty" else ""
+        // The generated codec handles invalid names. A literal "-" would instead exclude the field.
+        val value = sourceName.takeIf(::isValidTagName).orEmpty() + if (isOptional) ",omitempty" else ""
         val tag = "json:" + JsonToTypeLiteralSupport.quote(value, SupportedLanguage.GO)
         return if ('`' in tag) JsonToTypeLiteralSupport.quote(tag, SupportedLanguage.GO) else "`$tag`"
     }
