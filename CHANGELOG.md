@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-26
+
 ### Added
 
 - **Tree search**: Find keys and values in collapsed branches and large arrays. Press Enter or Shift+Enter to move between matches. Esc clears the search without removing a query filter.
@@ -517,7 +519,8 @@
 
 - Support for IntelliJ 2025.1
 
-[Unreleased]: https://github.com/buYoung/intellij-jsoninja/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/buYoung/intellij-jsoninja/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/buYoung/intellij-jsoninja/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/buYoung/intellij-jsoninja/compare/v1.15.0...v2.0.0
 [1.15.0]: https://github.com/buYoung/intellij-jsoninja/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/buYoung/intellij-jsoninja/compare/v1.13.0...v1.14.0
