@@ -6,6 +6,26 @@
 
 ### Added
 
+- **Tree search**: Find keys and values in collapsed branches and large arrays. Press Enter or Shift+Enter to move between matches. Esc clears the search without removing a query filter.
+- **Tutorial**: Run Start Tutorial from Find Action and switch to text instructions with How it works.
+
+### Changed
+
+- **Query bar**: Narrow windows give the input its own row. Enter runs a query on the original JSON; Shift+Enter runs it on the displayed result.
+- **API requests**: PATCH now uses the HTTP method directly, without a method override. An empty HTTP 204 response shows that the request succeeded.
+- **Request history**: URLs no longer retain query parameters in history. Reopening a request leaves the body and sensitive header values blank.
+- **Type conversion**: Changing output options reuses the current analysis. Editing a declaration cancels the previous analysis, and two conversions can run at the same time.
+
+### Fixed
+
+- **Editing and comparison**: Formatting keeps duplicate keys. Turning off Ignore Array Order in Diff restores the original order.
+- **File copies and settings**: Closing an edited file copy now asks before discarding changes. When synced and local settings differ, you can choose which to keep.
+- **Conversion and generation**: Insert converted output at the caret or replace just the selection. Generate samples from generic types, optional fields, schema references, and supported regular expressions in schema `pattern` fields.
+
+## [2.0.0] - 2026-11-24
+
+### Added
+
 - **JSON Query**:
   - Switch between JsonPath, JMESPath, and jq directly in the query bar.
   - Use the filter banner to restore the original JSON, open the result in a new tab, or apply the result as the tab's contents.
@@ -497,7 +517,8 @@
 
 - Support for IntelliJ 2025.1
 
-[Unreleased]: https://github.com/buYoung/intellij-jsoninja/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/buYoung/intellij-jsoninja/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/buYoung/intellij-jsoninja/compare/v1.15.0...v2.0.0
 [1.15.0]: https://github.com/buYoung/intellij-jsoninja/compare/v1.14.0...v1.15.0
 [1.14.0]: https://github.com/buYoung/intellij-jsoninja/compare/v1.13.0...v1.14.0
 [1.13.0]: https://github.com/buYoung/intellij-jsoninja/compare/v1.12.2...v1.13.0
